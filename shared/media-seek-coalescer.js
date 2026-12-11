@@ -6,6 +6,7 @@
   const DEFAULT_DUPLICATE_WINDOW_MS = 80;
   const DEFAULT_SEEK_TOLERANCE = 0.02;
   const DEFAULT_GRACE_MS = 180;
+  const DEFAULT_TIMER_COMMIT_DEDUP_MS = 2500;
 
   class MediaSeekCoalescer {
     constructor(options = {}) {
@@ -13,6 +14,7 @@
       this.duplicateWindowMs = options.duplicateWindowMs ?? DEFAULT_DUPLICATE_WINDOW_MS;
       this.tolerance = options.tolerance ?? DEFAULT_SEEK_TOLERANCE;
       this.graceMs = options.graceMs ?? DEFAULT_GRACE_MS;
+      this.timerCommitDedupMs = options.timerCommitDedupMs ?? DEFAULT_TIMER_COMMIT_DEDUP_MS;
       this.now = options.now ?? (() => performance.now());
       this.setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
       this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
@@ -23,18 +25,29 @@
 
       this.generation = 0;
       this.flushGen = 0;
+      this.requestSeq = 0;
       this.scrub = null;
       this.scrubTimer = null;
       this.pending = null;
       this.seeking = false;
       this.inFlight = null;
       this.lastRequest = null;
+      this.timerCommit = null;
       this.graceUntil = -Infinity;
       this.graceInstance = null;
     }
 
     get active() {
       return Boolean(this.scrub || this.pending || this.seeking);
+    }
+
+    activeFor(instanceKey) {
+      if (!instanceKey) return this.active;
+      return Boolean(
+        (this.scrub && this.scrub.instanceKey === instanceKey) ||
+        (this.pending && this.pending.instanceKey === instanceKey) ||
+        (this.seeking && this.inFlight && this.inFlight.instanceKey === instanceKey),
+      );
     }
 
     inGrace(instanceKey) {
@@ -81,6 +94,7 @@
       this.lastRequest = { instanceKey, value, fastSeek: Boolean(fastSeek), at: now };
 
       if (fastSeek) {
+        this.timerCommit = null;
         this.scrub = { id, instanceKey, value, generation: this.generation };
         if (this.scrubTimer !== null) {
           this.clearTimer(this.scrubTimer);
@@ -93,7 +107,7 @@
           if (!this.scrub || this.scrub.generation !== gen) return;
           const committed = this.scrub;
           this.scrub = null;
-          this.enqueueCommit(committed.id, committed.instanceKey, committed.value, gen);
+          this.enqueueCommit(committed.id, committed.instanceKey, committed.value, gen, true);
         }, this.fastSeekCommitMs);
         return true;
       }
@@ -106,22 +120,62 @@
       const hadScrub = this.scrub?.instanceKey === instanceKey;
       this.scrub = null;
 
+      // Only deduplicate a trailing release (fastSeek=false) that directly completes an
+      // earlier 180ms fastSeek timer commit for the exact same gesture & target with no
+      // newer seek queued behind it. If that timer commit is still in flight, stash the
+      // release so it retries once if the in-flight commit fails/cancels.
+      if (
+        !hadScrub &&
+        !this.pending &&
+        this.timerCommit &&
+        this.timerCommit.instanceKey === instanceKey &&
+        Math.abs(this.timerCommit.value - value) < this.tolerance
+      ) {
+        if (!this.timerCommit.done) {
+          this.timerCommit.deferredRelease = { id, instanceKey, value, generation: this.generation };
+          this.onOptimisticPosition?.(instanceKey, value);
+          return false;
+        }
+        if (now - this.timerCommit.doneAt < this.timerCommitDedupMs) {
+          this.timerCommit = null;
+          this.onOptimisticPosition?.(instanceKey, value);
+          return false;
+        }
+      }
+      this.timerCommit = null;
+
       if (!hadScrub && !this.seeking && !this.pending && Math.abs(currentPosition - value) < this.tolerance) {
         this.onOptimisticPosition?.(instanceKey, value);
         return false;
       }
 
       this.onOptimisticPosition?.(instanceKey, value);
-      this.enqueueCommit(id, instanceKey, value, this.generation);
+      this.enqueueCommit(id, instanceKey, value, this.generation, false);
       return true;
     }
 
-    enqueueCommit(id, instanceKey, value, generation) {
-      this.pending = { id, instanceKey, value, generation };
+    enqueueCommit(id, instanceKey, value, generation, fromTimer = false) {
+      const requestId = ++this.requestSeq;
+      const prevInFlight = this.inFlight;
+      if (fromTimer) {
+        this.timerCommit = {
+          id,
+          instanceKey,
+          value,
+          requestId,
+          done: false,
+          doneAt: -Infinity,
+          deferredRelease: null,
+        };
+      }
+      this.pending = { id, instanceKey, value, generation, requestId };
       this.graceInstance = instanceKey;
       this.graceUntil = this.now() + this.graceMs;
-      if (this.seeking && this.flushGen === generation) this.onCancelInFlight?.(id, instanceKey);
+      if (this.seeking && this.flushGen === generation && prevInFlight) {
+        this.onCancelInFlight?.(prevInFlight.id, prevInFlight.instanceKey, prevInFlight.requestId);
+      }
       void this.flush(generation);
+      return requestId;
     }
 
     async flush(generation) {
@@ -134,24 +188,59 @@
           this.pending = null;
           if (request.generation !== generation) continue;
           this.inFlight = request;
+          let failed = false;
           try {
-            await this.onCommit?.(request.id, request.value, request.instanceKey, request.generation);
+            const committed = await this.onCommit?.(
+              request.id,
+              request.value,
+              request.instanceKey,
+              request.generation,
+              request.requestId,
+            );
+            if (committed === false) failed = true;
           } catch (error) {
-            if (this.generation !== generation) return;
-            this.onTrace('system-media-seek-error', { reason: error?.message || String(error) });
-            if (this.pending) continue;
+            failed = true;
+            if (this.generation === generation) {
+              this.onTrace('system-media-seek-error', { reason: error?.message || String(error) });
+            }
           } finally {
             if (this.inFlight === request) this.inFlight = null;
           }
+          if (this.timerCommit?.requestId === request.requestId) {
+            const tc = this.timerCommit;
+            if (failed) {
+              this.timerCommit = null;
+              if (tc.deferredRelease && this.generation === generation && !this.pending) {
+                const retry = tc.deferredRelease;
+                this.pending = {
+                  id: retry.id,
+                  instanceKey: retry.instanceKey,
+                  value: retry.value,
+                  generation,
+                  requestId: ++this.requestSeq,
+                };
+              }
+            } else if (tc.deferredRelease) {
+              // Deferred release already satisfied by this succeeded commit.
+              this.timerCommit = null;
+            } else {
+              tc.done = true;
+              tc.doneAt = this.now();
+            }
+          }
           if (this.generation !== generation) return;
           if (this.pending) continue;
-          this.onTrace('system-media-seek', { id: request.id, position: request.value });
+          if (!failed) {
+            this.onTrace('system-media-seek', { id: request.id, position: request.value });
+          }
         }
       } finally {
         if (this.flushGen === generation) {
           this.seeking = false;
           this.inFlight = null;
-          this.onOptimisticPosition?.(null, null);
+          if (!this.scrub && !this.pending) {
+            this.onOptimisticPosition?.(null, null);
+          }
         }
       }
     }
@@ -169,10 +258,11 @@
       this.inFlight = null;
       this.seeking = false;
       this.lastRequest = null;
+      this.timerCommit = null;
       this.clearGrace();
       if (prevInFlight) {
         try {
-          this.onCancelInFlight?.(prevInFlight.id, prevInFlight.instanceKey);
+          this.onCancelInFlight?.(prevInFlight.id, prevInFlight.instanceKey, prevInFlight.requestId);
         } catch {}
       }
     }

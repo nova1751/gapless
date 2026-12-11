@@ -2,23 +2,28 @@
 (() => {
   'use strict';
   class MacMediaSession {
-    constructor({ snapshot, seek, cancelSeek, transport, trace }) {
+    constructor({ snapshot, seek, cancelSeek, onSeekStart, onSeekIdle, transport, trace }) {
       this.snapshot = snapshot; this.seek = seek; this.transport = transport; this.trace = trace; this.media = navigator.mediaSession;
-      this.cancelSeek = cancelSeek;
+      this.cancelSeek = cancelSeek; this.onSeekStart = onSeekStart; this.onSeekIdle = onSeekIdle;
       this.supported = !!(this.media?.setActionHandler && this.media.setPositionState && globalThis.MediaMetadata);
       this.active = false; this.failed = false; this.generation = 0; this.positionAt = -Infinity;
       this.actions = ['play', 'pause', 'previoustrack', 'nexttrack', 'seekto'];
       this.coalescer = globalThis.GaplessMediaSeekCoalescer && new globalThis.GaplessMediaSeekCoalescer({
-        onCommit: async (id, value, instanceKey) => {
+        onCommit: async (id, value, instanceKey, _generation, requestId) => {
           const s = this.snapshot();
-          if (!this.active || !s?.owns || s.canSeek === false || s.id !== id) return;
-          if (s.instanceKey && instanceKey && s.instanceKey !== instanceKey) return;
-          await this.seek(id, value, instanceKey);
+          if (!this.active || !s?.owns || s.canSeek === false || s.id !== id) return false;
+          if (s.instanceKey && instanceKey && s.instanceKey !== instanceKey) return false;
+          return this.seek(id, value, instanceKey, requestId);
         },
-        onCancelInFlight: (id, instanceKey) => this.cancelSeek?.(id, instanceKey),
+        onCancelInFlight: (id, instanceKey, requestId) => this.cancelSeek?.(id, instanceKey, requestId),
         onOptimisticPosition: (instanceKey, value) => {
-          if (instanceKey && Number.isFinite(value)) this.publishPosition(value);
-          else this.sync(true);
+          if (instanceKey && Number.isFinite(value)) {
+            this.onSeekStart?.(instanceKey);
+            this.publishPosition(value);
+          } else {
+            this.onSeekIdle?.();
+            this.sync(true);
+          }
         },
         onTrace: (event, detail) => this.trace(event, detail),
       });
@@ -61,9 +66,14 @@
       // The native hotkey bridge and Chromium can receive the same system
       // command. Keep this guard when a skip starts native Load.
       if (this.lastTransport?.group === group && now - this.lastTransport.at < 80) return true;
-      if (!this.active || !s?.owns || s.controlsReady === false) return false;
+      const isPlaybackControl = group === 'playback';
+      const ready = isPlaybackControl ? (s?.transportReady ?? s?.controlsReady) !== false : s?.controlsReady !== false;
+      if (!this.active || !s?.owns || !ready) return false;
       this.lastTransport = { group, at: now };
-      if (action === 'toggle') action = s.playing ? 'pause' : 'play';
+      if (action === 'toggle') {
+        const isPlaying = Boolean(s.playing || (s.canSeek !== false && s.seekPending && s.seekPlaying));
+        action = isPlaying ? 'pause' : 'play';
+      }
       if (action === 'nexttrack' || action === 'previoustrack') this.coalescer?.cancel();
       else if (action === 'pause') this.coalescer?.clearGrace();
       try {
@@ -80,6 +90,16 @@
     }
     clearSeekGrace() {
       this.coalescer?.clearGrace();
+    }
+    hasPendingSeek(instanceKey) {
+      if (!this.active) return false;
+      if (this.coalescer) return this.coalescer.activeFor(instanceKey);
+      return Boolean(this.pendingSeek || this.seeking);
+    }
+    cancelSeekForExternal() {
+      this.coalescer?.cancel();
+      this.pendingSeek = null;
+      this.onSeekIdle?.();
     }
     requestSeek(target, fastSeek = false) {
       const s = this.snapshot();
@@ -152,13 +172,14 @@
               album: m.albumName || '', artwork: m.url ? [{ src: m.url }] : [] });
           }
         }
-        // Only hold playbackState steady during an active seek grace window when the player
-        // still intends to play and can seek (never mask an explicit user pause or fallback).
+        // Only hold playbackState steady during an active seek when the player
+        // still intends to play (never mask an explicit user pause or fallback).
         if (!s.playing && (!canSeek || (!s.seekPending && !this.coalescer?.active))) {
           this.coalescer?.clearGrace();
         }
         const effectivePlaying =
           s.playing ||
+          Boolean(canSeek && s.seekPending && s.seekPlaying) ||
           Boolean(canSeek && this.playing && s.seekPending && this.coalescer?.inGrace(instanceKey));
         if (this.playing !== effectivePlaying) {
           this.playing = effectivePlaying; this.positionAt = -Infinity;
@@ -172,11 +193,17 @@
           } else this.audio.pause();
         }
         const coalescing = canSeek && Boolean(this.coalescer?.active);
-        const basePosition = canSeek && Number.isFinite(s.seekTarget) ? s.seekTarget : s.position;
+        const anchorPosition = Number.isFinite(s.anchorPosition) ? s.anchorPosition : null;
+        const basePosition =
+          anchorPosition !== null
+            ? anchorPosition
+            : canSeek && Number.isFinite(s.seekTarget)
+              ? s.seekTarget
+              : s.position;
         const optimisticPosition =
           canSeek && this.coalescer
             ? this.coalescer.displayPosition(instanceKey, basePosition)
-            : s.position;
+            : basePosition;
         const seeking = canSeek && (coalescing || !!this.pendingSeek || !!this.seeking || !!s.seekPending);
         if (seeking && Number.isFinite(optimisticPosition) && (force || this.positionAt === -Infinity)) {
           this.publishPosition(optimisticPosition);
@@ -200,6 +227,7 @@
         try { this.audio.pause(); this.audio.removeAttribute('src'); this.audio.load(); } catch { /* Element is being discarded. */ }
         this.audio = null;
       }
+      this.onSeekIdle?.();
       if (this.url) URL.revokeObjectURL(this.url); this.url = null;
       for (const action of this.actions) try { this.media.setActionHandler(action, null); } catch { /* Partial acquire. */ }
       try { this.media.playbackState = 'none'; this.media.metadata = null; this.media.setPositionState(); }

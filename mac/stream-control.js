@@ -19,16 +19,16 @@
       const start = Math.floor(target * entry.spec.rate);
       return globalThis.GaplessSeekRange.until(entry, start) >= Math.min(entry.buffer.length, Math.ceil((target + ahead) * entry.spec.rate));
     }
-    cancel(track, reason = 'cancelled', keepLoad = false) {
+    cancel(track, reason = 'cancelled', keepInFlight = false) {
       const controller = track?.streamPreparation;
-      if (keepLoad && controller?.purpose === 'load') return;
+      if (keepInFlight && (controller?.purpose === 'load' || controller?.purpose === 'seek')) return;
       controller?.abort(StreamControl.failure(reason));
       if (track) {
         track.streamPreparation = null;
         if (controller?.entry?.stream) controller.entry.stream.priorityTarget = null;
       }
     }
-    async prepare(track, target, valid, { purpose = 'seek', ahead } = {}) {
+    async prepare(track, target, valid, { purpose = 'seek', ahead, requestId = 0 } = {}) {
       // An older file/intent check can finish after a newer preparation starts.
       // Reject that caller before it can abort the current controller.
       if (!valid() || !this.resources.enabled) throw StreamControl.failure('stale');
@@ -36,7 +36,7 @@
       const controller = track.streamPreparation = new AbortController();
       const entry = track.entry, signal = controller.signal;
       const targetAhead = () => ahead ?? this.defaultAhead(entry, target);
-      controller.purpose = purpose; controller.entry = entry; controller.target = target;
+      controller.purpose = purpose; controller.entry = entry; controller.target = target; controller.requestId = requestId;
       const timer = setTimeout(() => controller.abort(StreamControl.failure('timeout')), 10000);
       const check = () => {
         if (signal.aborted) throw signal.reason;

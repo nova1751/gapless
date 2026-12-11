@@ -124,6 +124,171 @@ test('GaplessMediaSeekCoalescer coalesces fastSeek drags, preserves optimistic p
   assert.equal(coalescer.inGrace('2:1:t1'), true);
   coalescer.clearGrace();
   assert.equal(coalescer.inGrace('2:1:t1'), false);
+  await new Promise((r) => setImmediate(r));
+
+  // A trailing release (fastSeek=false) matching the target already committed by the 180ms fastSeek timer
+  // must NOT cancel and re-commit the same seek a second time.
+  const commitsBefore = commits.length;
+  coalescer.request({
+    id: 't1',
+    instanceKey: '2:1:t1',
+    target: 80,
+    duration: 200,
+    currentPosition: 40,
+    fastSeek: true,
+  });
+  clock += 180;
+  for (const [tid, entry] of [...timers]) {
+    if (entry.at <= clock) {
+      timers.delete(tid);
+      entry.fn();
+    }
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(commits.length, commitsBefore + 1);
+  clock += 800;
+  const dupAccepted = coalescer.request({
+    id: 't1',
+    instanceKey: '2:1:t1',
+    target: 80,
+    duration: 200,
+    currentPosition: 40,
+    fastSeek: false,
+  });
+  assert.equal(dupAccepted, false);
+  assert.equal(commits.length, commitsBefore + 1);
+
+  // If a newer target (120) was scrubbed after 80 committed, returning to 80 must NOT be dropped.
+  let resolveSlowCommit;
+  const slowCommits = [];
+  const slowCoalescer = new MediaSeekCoalescer({
+    fastSeekCommitMs: 180,
+    now: () => clock,
+    setTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, at: clock + ms });
+      return id;
+    },
+    clearTimer: (id) => timers.delete(id),
+    onCommit: (id, value) => {
+      slowCommits.push({ id, value });
+      return new Promise((r) => {
+        resolveSlowCommit = r;
+      });
+    },
+  });
+  slowCoalescer.request({ id: 't1', instanceKey: '2:1:t1', target: 80, duration: 200, currentPosition: 40, fastSeek: true });
+  clock += 180;
+  for (const [tid, entry] of [...timers]) {
+    if (entry.at <= clock) {
+      timers.delete(tid);
+      entry.fn();
+    }
+  }
+  assert.equal(slowCommits.length, 1);
+  // Scrub away to 120 while 80 is still in-flight, then return to 80 and release.
+  slowCoalescer.request({ id: 't1', instanceKey: '2:1:t1', target: 120, duration: 200, currentPosition: 40, fastSeek: true });
+  const returnTo80 = slowCoalescer.request({ id: 't1', instanceKey: '2:1:t1', target: 80, duration: 200, currentPosition: 40, fastSeek: false });
+  assert.equal(returnTo80, true);
+  resolveSlowCommit();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(slowCommits.map((c) => c.value), [80, 80]);
+
+  // If a timer-committed seek fails/cancels (e.g. paused while buffering), a trailing fastSeek=false
+  // at the same position must NOT be swallowed by timerCommit.
+  let failOnce = true;
+  const retryCommits = [];
+  const retryCoalescer = new MediaSeekCoalescer({
+    fastSeekCommitMs: 180,
+    now: () => clock,
+    setTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, at: clock + ms });
+      return id;
+    },
+    clearTimer: (id) => timers.delete(id),
+    onCommit: async (id, value) => {
+      retryCommits.push({ id, value });
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('cancelled');
+      }
+    },
+  });
+  retryCoalescer.request({ id: 't1', instanceKey: '2:1:t1', target: 80, duration: 200, currentPosition: 40, fastSeek: true });
+  clock += 180;
+  for (const [tid, entry] of [...timers]) {
+    if (entry.at <= clock) {
+      timers.delete(tid);
+      entry.fn();
+    }
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(retryCommits.length, 1);
+  clock += 100;
+  const retryAccepted = retryCoalescer.request({ id: 't1', instanceKey: '2:1:t1', target: 80, duration: 200, currentPosition: 40, fastSeek: false });
+  assert.equal(retryAccepted, true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(retryCommits.length, 2);
+
+  // If a trailing fastSeek=false arrives while the timer commit is STILL in-flight, and that in-flight
+  // timer commit then fails, the stashed release must retry automatically once.
+  let rejectInFlight;
+  const inflightCommits = [];
+  const inflightCoalescer = new MediaSeekCoalescer({
+    fastSeekCommitMs: 180,
+    now: () => clock,
+    setTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, at: clock + ms });
+      return id;
+    },
+    clearTimer: (id) => timers.delete(id),
+    onCommit: (id, value) => {
+      inflightCommits.push({ id, value });
+      if (inflightCommits.length === 1) {
+        return new Promise((_, reject) => {
+          rejectInFlight = reject;
+        });
+      }
+      return Promise.resolve();
+    },
+  });
+  inflightCoalescer.request({ id: 't1', instanceKey: '2:1:t1', target: 80, duration: 200, currentPosition: 40, fastSeek: true });
+  clock += 180;
+  for (const [tid, entry] of [...timers]) {
+    if (entry.at <= clock) {
+      timers.delete(tid);
+      entry.fn();
+    }
+  }
+  assert.equal(inflightCommits.length, 1);
+  // Release while timer commit is still in flight.
+  clock += 20;
+  const deferredRelease = inflightCoalescer.request({ id: 't1', instanceKey: '2:1:t1', target: 80, duration: 200, currentPosition: 40, fastSeek: false });
+  assert.equal(deferredRelease, false);
+  // Now fail the in-flight commit -> stashed release must retry automatically.
+  rejectInFlight(new Error('cancelled'));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(inflightCommits.length, 2);
+
+  // A successful timerCommit must expire so a later discrete seek to the same position (e.g. 0s after 30s) is NOT swallowed.
+  const commitsBeforeExpiry = commits.length;
+  coalescer.request({ id: 't1', instanceKey: '2:1:t1', target: 0, duration: 200, currentPosition: 40, fastSeek: true });
+  clock += 180;
+  for (const [tid, entry] of [...timers]) {
+    if (entry.at <= clock) {
+      timers.delete(tid);
+      entry.fn();
+    }
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(commits.length, commitsBeforeExpiry + 1);
+  clock += 30_000;
+  const laterJump = coalescer.request({ id: 't1', instanceKey: '2:1:t1', target: 0, duration: 200, currentPosition: 30, fastSeek: false });
+  assert.equal(laterJump, true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(commits.length, commitsBeforeExpiry + 2);
 });
 
 test('GaplessMp3Demuxer parses Xing/LAME trim, handles split ID3v2 headers, ignores unknown Xing tags, and flags truncated tails', () => {
