@@ -94,9 +94,324 @@
         })
         .finally(() => { if (state.ensureController === controller) state.ensureController = null; });
     }
+    async decodeMp3Stream(job, source, input) {
+      const mp3Mod = globalThis.GaplessMp3Demuxer;
+      const wcMod = globalThis.GaplessWebCodecsDecoder;
+      if (!mp3Mod?.Mp3Demuxer || !wcMod?.createSession || input.partial) {
+        return super.decodeInput(job, source, input);
+      }
+
+      clearTimeout(job.acquisitionTimer);
+      const started = performance.now();
+      const expectedSize = source.localKey
+        ? Number(input.response.headers.get('content-length'))
+        : Number(source.size);
+      const demuxer = new mp3Mod.Mp3Demuxer(
+        Number.isFinite(expectedSize) && expectedSize > 0 ? expectedSize : undefined,
+      );
+      let reader;
+      let session = null;
+      let entry = null;
+      let published = false;
+      let total = 0;
+      let workAt = performance.now();
+      // For MP3s without exact Xing/Info/VBRI frame counts, accumulate PCM chunks under strict
+      // budget reservation and only publish a single exact-length AudioBuffer at EOF so track.end
+      // never shifts after StreamingClock schedules a successor.
+      let exactKnown = false;
+      let pendingChunks = [];
+      let pendingFrames = 0;
+      let pendingFormat = null;
+      let pendingReservedBytes = 0;
+
+      const appendPcm = (planes, frames) => {
+        this.check(job);
+        if (frames === 0) return;
+        if (exactKnown && entry) {
+          const end = entry.stream.decodedFrames + frames;
+          if (end > entry.spec.frames) throw new Error('decode-stream-length');
+          for (let ch = 0; ch < entry.spec.channels; ch++) {
+            entry.buffer.copyToChannel(planes[ch].subarray(0, frames), ch, entry.stream.decodedFrames);
+          }
+          entry.stream.decodedFrames = end;
+          if (!published && end >= Math.min(entry.spec.frames, Math.ceil(entry.spec.rate * 0.75))) {
+            published = true;
+            job.publish?.(entry);
+            this.trace('stream-ready', {
+              id: job.ref.id,
+              codec: 'mp3',
+              readyMs: Math.round(performance.now() - started),
+              bufferedSeconds: end / entry.spec.rate,
+              origin: input.kind,
+              sourceRate: entry.spec.rate,
+            });
+          }
+          return;
+        }
+        const chunkBytes = frames * pendingFormat.channels * 4;
+        this.reserve(job, job.reserve + chunkBytes);
+        pendingReservedBytes += chunkBytes;
+        pendingChunks.push(planes.map((p) => p.slice(0, frames)));
+        pendingFrames += frames;
+      };
+
+      const ensureSession = async () => {
+        if (session || !demuxer.format) return;
+        const fmt = demuxer.format;
+        const created = await wcMod.createSession({
+          codec: 'mp3',
+          sampleRate: fmt.sampleRate,
+          channels: fmt.channels,
+          trimStart: fmt.trimStart || 0,
+          trimEnd: fmt.trimEnd || 0,
+          signal: job.controller.signal,
+          onPcm: appendPcm,
+          onError: () => {
+            if (entry) entry.stream.error = 'decode-stream-failed';
+          },
+        });
+        if (!created) throw new Error('native-only-mp3-codec');
+        session = created;
+        pendingFormat = fmt;
+        exactKnown = Boolean(fmt.hasExactFrames && fmt.totalFrames > 0);
+        if (exactKnown) {
+          const spec = {
+            codec: 'mp3',
+            rate: fmt.sampleRate,
+            channels: fmt.channels,
+            bits: null,
+            frames: fmt.totalFrames,
+            duration: fmt.totalFrames / fmt.sampleRate,
+          };
+          const size = spec.frames * spec.channels * 4;
+          this.reserve(job, size + 8 * 1024 * 1024);
+          const buffer = new AudioBuffer({
+            length: spec.frames,
+            numberOfChannels: spec.channels,
+            sampleRate: spec.rate,
+          });
+          const hash = fingerprint(source);
+          const identity = source.localKey ? globalThis.GaplessAudioResources.localIdentity(source) : job.identity;
+          const progressWaiters = new Set();
+          entry = {
+            id: job.ref.id,
+            requestKey: this.requestKey(job.ref),
+            key: `${this.requestKey(job.ref)}:${identity}:${spec.rate}`,
+            identity,
+            source,
+            hash,
+            level: source.level,
+            requestedLevel: job.ref.level,
+            spec,
+            buffer,
+            size,
+            duration: spec.duration,
+            origin: input.kind,
+            acquisition: input.acquisition,
+            pins: 0,
+            stream: {
+              decodedFrames: 0,
+              done: false,
+              error: null,
+              bounded: false,
+              signal: job.controller.signal,
+              notifyProgress: () => { for (const wake of progressWaiters) wake(); progressWaiters.clear(); },
+              waitProgress: (ms = 30) => new Promise(resolve => {
+                const done = () => { clearTimeout(timer); progressWaiters.delete(done); resolve(); };
+                const timer = setTimeout(done, ms);
+                progressWaiters.add(done);
+              }),
+            },
+          };
+          this.entries.set(entry.key, entry);
+          this.reserved -= size;
+          job.reserve -= size;
+        }
+      };
+
+      let onReadAbort = null;
+      try {
+        if (!input.response.ok) throw new Error('stream-read');
+        reader = input.response.body.getReader();
+        onReadAbort = () => {
+          try { Promise.resolve(reader?.cancel()).catch(() => {}); } catch {}
+        };
+        job.controller.signal.addEventListener('abort', onReadAbort, { once: true });
+        if (job.controller.signal.aborted) onReadAbort();
+        while (true) {
+          this.check(job);
+          let stalled;
+          let onStepAbort;
+          let chunk;
+          try {
+            chunk = await Promise.race([
+              reader.read(),
+              new Promise((_, reject) => {
+                stalled = setTimeout(() => reject(new Error('stream-read-stalled')), 10000);
+                onStepAbort = () => reject(new Error(job.controller.signal.reason || 'cancelled'));
+                if (job.controller.signal.aborted) onStepAbort();
+                else job.controller.signal.addEventListener('abort', onStepAbort, { once: true });
+              }),
+            ]);
+          } finally {
+            clearTimeout(stalled);
+            if (onStepAbort) job.controller.signal.removeEventListener('abort', onStepAbort);
+          }
+          if (chunk.done) break;
+          for (let at = 0; at < chunk.value.length; at += 32768) {
+            this.check(job);
+            const part = chunk.value.subarray(at, at + 32768);
+            const bytes = input.transform ? await input.transform(part) : part;
+            total += bytes.length;
+            if (total > this.fileLimit) throw new Error('native-only-file-size');
+            const packets = demuxer.push(bytes);
+            if (!session && demuxer.format) await ensureSession();
+            if (session && packets.length > 0) {
+              await session.decodePackets(packets);
+            }
+            if (performance.now() - workAt >= 4) {
+              await yieldWork();
+              workAt = performance.now();
+            }
+          }
+        }
+
+        const tailPackets = demuxer.flush();
+        if (!session && demuxer.format) await ensureSession();
+        if (!session || !pendingFormat) throw new Error('decode-stream-empty');
+        if (tailPackets.length > 0) await session.decodePackets(tailPackets);
+        await session.flush();
+        this.check(job);
+
+        if (demuxer.truncatedTail) throw new Error('decode-stream-truncated');
+        if (this.exactSize && Number.isFinite(expectedSize) && expectedSize > 0 && total !== expectedSize) {
+          throw new Error('decode-stream-length');
+        }
+        await input.validate?.(total);
+        this.check(job);
+
+        if (exactKnown && entry) {
+          if (entry.stream.decodedFrames !== entry.spec.frames) {
+            throw new Error('decode-stream-length');
+          }
+        } else {
+          if (pendingFrames <= 0) throw new Error('decode-stream-empty');
+          const spec = {
+            codec: 'mp3',
+            rate: pendingFormat.sampleRate,
+            channels: pendingFormat.channels,
+            bits: null,
+            frames: pendingFrames,
+            duration: pendingFrames / pendingFormat.sampleRate,
+          };
+          const size = spec.frames * spec.channels * 4;
+          // Reserve the peak memory while both pendingChunks and the final AudioBuffer coexist.
+          this.reserve(job, job.reserve + size + 8 * 1024 * 1024);
+          const buffer = new AudioBuffer({
+            length: spec.frames,
+            numberOfChannels: spec.channels,
+            sampleRate: spec.rate,
+          });
+          let offset = 0;
+          for (const planes of pendingChunks) {
+            const len = planes[0].length;
+            for (let ch = 0; ch < spec.channels; ch++) {
+              buffer.copyToChannel(planes[ch], ch, offset);
+            }
+            offset += len;
+          }
+          pendingChunks = [];
+          this.reserved -= pendingReservedBytes;
+          job.reserve -= pendingReservedBytes;
+          pendingReservedBytes = 0;
+
+          const hash = fingerprint(source);
+          const identity = source.localKey ? globalThis.GaplessAudioResources.localIdentity(source) : job.identity;
+          const progressWaiters = new Set();
+          entry = {
+            id: job.ref.id,
+            requestKey: this.requestKey(job.ref),
+            key: `${this.requestKey(job.ref)}:${identity}:${spec.rate}`,
+            identity,
+            source,
+            hash,
+            level: source.level,
+            requestedLevel: job.ref.level,
+            spec,
+            buffer,
+            size,
+            duration: spec.duration,
+            origin: input.kind,
+            acquisition: input.acquisition,
+            pins: 0,
+            stream: {
+              decodedFrames: pendingFrames,
+              done: false,
+              error: null,
+              bounded: false,
+              notifyProgress: () => { for (const wake of progressWaiters) wake(); progressWaiters.clear(); },
+              waitProgress: (ms = 30) => new Promise(resolve => {
+                const done = () => { clearTimeout(timer); progressWaiters.delete(done); resolve(); };
+                const timer = setTimeout(done, ms);
+                progressWaiters.add(done);
+              }),
+            },
+          };
+          this.entries.set(entry.key, entry);
+          this.reserved -= size;
+          job.reserve -= size;
+        }
+
+        entry.stream.done = true;
+        entry.stream.notifyProgress?.();
+        this.failures.delete(entry.requestKey);
+        this.trace('stream-complete', {
+          id: job.ref.id,
+          codec: 'mp3',
+          frames: entry.spec.frames,
+          sourceRate: entry.spec.rate,
+          elapsedMs: Math.round(performance.now() - started),
+          origin: input.kind,
+        });
+        return entry;
+      } catch (error) {
+        if (entry) {
+          entry.stream.error = 'decode-stream-failed';
+          entry.stream.notifyProgress?.();
+          if (!entry.pins && this.entries.get(entry.key) === entry) this.entries.delete(entry.key);
+        }
+        if (published) throw new Error('decode-stream-failed');
+        throw error;
+      } finally {
+        if (onReadAbort) job.controller.signal.removeEventListener('abort', onReadAbort);
+        session?.close();
+        pendingChunks = [];
+        input.dispose?.();
+        if (reader) {
+          try { await reader.cancel(); } catch {}
+          try { reader.releaseLock?.(); } catch {}
+        }
+        this.reserved -= job.reserve;
+        job.reserve = 0;
+      }
+    }
     async decodeInput(job, source, input) {
       const flac = source.audioFormat === 'flac' || /\.flac$/i.test(source.localKey || source.path || '');
-      if (!flac || !globalThis['flac-decoder']?.FLACDecoder) return super.decodeInput(job, source, input);
+      if (!flac) {
+        const mp3 = source.audioFormat === 'mp3' || /\.mp3$/i.test(source.localKey || source.path || '');
+        if (mp3 && globalThis.GaplessMp3Demuxer && globalThis.GaplessWebCodecsDecoder && !input.partial) {
+          const supported = await globalThis.GaplessWebCodecsDecoder.isConfigSupported({
+            codec: 'mp3',
+            sampleRate: 44100,
+            numberOfChannels: 2,
+          });
+          if (supported) {
+            return await this.decodeMp3Stream(job, source, input);
+          }
+        }
+        return super.decodeInput(job, source, input);
+      }
+      if (!globalThis['flac-decoder']?.FLACDecoder) return super.decodeInput(job, source, input);
       clearTimeout(job.acquisitionTimer);
       let reader, decoder, entry, total = 0, published = false;
       const started = performance.now();
@@ -165,6 +480,7 @@
                 source, hash, level: source.level, requestedLevel: job.ref.level,
                 spec, buffer, size, duration: spec.duration, origin: input.kind, acquisition: input.acquisition, pins: 0,
                 stream: { decodedFrames: 0, done: false, error: null, bounded: !!bounded,
+                  signal: job.controller.signal,
                   hasDiskCoverage: input.hasDiskCoverage || null,
                   updateSource: input.updateSource ? nextSource => {
                     if (!input.updateSource(nextSource)) return false;
@@ -248,7 +564,7 @@
           entry.stream.notifyProgress?.();
           // Once published, fallback must be coordinated by the player, never
           // silently splice a second source into this partially heard stream.
-          if (!entry.pins) this.entries.delete(entry.key);
+          if (!entry.pins && this.entries.get(entry.key) === entry) this.entries.delete(entry.key);
         }
         if (published) throw new Error('decode-stream-failed');
         throw error;

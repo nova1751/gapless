@@ -8,6 +8,30 @@
       this.supported = !!(this.media?.setActionHandler && this.media.setPositionState && globalThis.MediaMetadata);
       this.active = false; this.failed = false; this.generation = 0; this.positionAt = -Infinity;
       this.actions = ['play', 'pause', 'previoustrack', 'nexttrack', 'seekto'];
+      this.coalescer = globalThis.GaplessMediaSeekCoalescer && new globalThis.GaplessMediaSeekCoalescer({
+        onCommit: async (id, value, instanceKey) => {
+          const s = this.snapshot();
+          if (!this.active || !s?.owns || s.canSeek === false || s.id !== id) return;
+          if (s.instanceKey && instanceKey && s.instanceKey !== instanceKey) return;
+          await this.seek(id, value, instanceKey);
+        },
+        onCancelInFlight: (id, instanceKey) => this.cancelSeek?.(id, instanceKey),
+        onOptimisticPosition: (instanceKey, value) => {
+          if (instanceKey && Number.isFinite(value)) this.publishPosition(value);
+          else this.sync(true);
+        },
+        onTrace: (event, detail) => this.trace(event, detail),
+      });
+    }
+    publishPosition(position) {
+      if (!this.supported || this.failed || !this.active) return;
+      const s = this.snapshot();
+      if (!s?.owns || !Number.isFinite(s.duration) || s.duration <= 0) return;
+      try {
+        this.media.setPositionState({ duration: s.duration, playbackRate: 1,
+          position: Math.max(0, Math.min(s.duration, position)) });
+        this.positionAt = performance.now(); this.revision = s.revision;
+      } catch (error) { this.fail(error); }
     }
     acquire() {
       // Chromium needs a persistent media element for the system session. This
@@ -22,9 +46,11 @@
       this.url = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
       this.audio = new Audio(this.url); this.audio.loop = true; this.active = true; this.generation++;
       this.key = ''; this.playing = null; this.revision = -1; this.positionAt = -Infinity;
+      this.instanceKey = null; this.lastCanSeek = true;
+      this.coalescer?.cancel();
       for (const action of this.actions) this.media.setActionHandler(action, detail => {
-        this.trace('system-media-action', { action });
-        if (action === 'seekto') this.requestSeek(detail.seekTime);
+        this.trace('system-media-action', { action, fastSeek: action === 'seekto' ? Boolean(detail?.fastSeek) : undefined });
+        if (action === 'seekto') this.requestSeek(detail?.seekTime, Boolean(detail?.fastSeek));
         else this.requestTransport(action);
       });
       this.trace('system-media-acquired');
@@ -38,6 +64,8 @@
       if (!this.active || !s?.owns || s.controlsReady === false) return false;
       this.lastTransport = { group, at: now };
       if (action === 'toggle') action = s.playing ? 'pause' : 'play';
+      if (action === 'nexttrack' || action === 'previoustrack') this.coalescer?.cancel();
+      else if (action === 'pause') this.coalescer?.clearGrace();
       try {
         this.transport(s.id, action);
         this.sync(true);
@@ -50,12 +78,22 @@
       this.sync(true);
       if (this.ready) await this.ready;
     }
-    requestSeek(target) {
+    clearSeekGrace() {
+      this.coalescer?.clearGrace();
+    }
+    requestSeek(target, fastSeek = false) {
       const s = this.snapshot();
-      if (!this.active || !s?.owns || s.controlsReady === false || !Number.isFinite(target)) return;
+      if (!this.active || !s?.owns || s.controlsReady === false || s.canSeek === false || !Number.isFinite(target)) return;
+      const instanceKey = s.instanceKey || s.id;
+      if (this.instanceKey && this.instanceKey !== instanceKey) {
+        this.coalescer?.cancel();
+      }
+      this.instanceKey = instanceKey;
+      if (this.coalescer) {
+        this.coalescer.request({ id: s.id, instanceKey, target, duration: s.duration, currentPosition: s.position, fastSeek });
+        return;
+      }
       const value = Math.max(0, Math.min(s.duration - 0.001, target)), now = performance.now();
-      // macOS can deliver the same drag twice. Merge duplicates and keep only
-      // the latest pending target while the current request completes.
       if (this.lastSeek?.id === s.id && now - this.lastSeek.at < 80
         && Math.abs(this.lastSeek.value - value) < 0.02) return;
       this.lastSeek = { id: s.id, value, at: now };
@@ -74,7 +112,6 @@
           try { await this.seek(request.id, request.value); }
           catch (error) {
             this.trace('system-media-seek-error', { reason: error.message });
-            // A newer drag must survive cancellation of its predecessor.
             if (this.pendingSeek) continue;
             this.sync(true); continue;
           }
@@ -95,6 +132,17 @@
         const s = this.snapshot();
         if (!s?.owns) { this.release(); return; }
         if (!this.active) { if (!s.playing || s.canAcquire === false) return; this.acquire(); }
+        const instanceKey = s.instanceKey || s.id;
+        const canSeek = s.canSeek !== false;
+        const canSeekDropped = this.lastCanSeek !== false && !canSeek;
+        this.lastCanSeek = canSeek;
+        if (this.instanceKey && this.instanceKey !== instanceKey) this.coalescer?.cancel();
+        if (!canSeek) {
+          this.coalescer?.cancel();
+          this.coalescer?.clearGrace();
+          if (canSeekDropped) force = true;
+        }
+        this.instanceKey = instanceKey;
         const m = s.metadata;
         if (m) {
           const key = JSON.stringify([s.id, m.songName, m.artistName, m.albumName, m.url]);
@@ -104,22 +152,37 @@
               album: m.albumName || '', artwork: m.url ? [{ src: m.url }] : [] });
           }
         }
-        if (this.playing !== s.playing) {
-          this.playing = s.playing; this.positionAt = -Infinity;
+        // Only hold playbackState steady during an active seek grace window when the player
+        // still intends to play and can seek (never mask an explicit user pause or fallback).
+        if (!s.playing && (!canSeek || (!s.seekPending && !this.coalescer?.active))) {
+          this.coalescer?.clearGrace();
+        }
+        const effectivePlaying =
+          s.playing ||
+          Boolean(canSeek && this.playing && s.seekPending && this.coalescer?.inGrace(instanceKey));
+        if (this.playing !== effectivePlaying) {
+          this.playing = effectivePlaying; this.positionAt = -Infinity;
           const playEpoch = this.playEpoch = (this.playEpoch || 0) + 1;
-          this.media.playbackState = s.playing ? 'playing' : 'paused';
-          if (s.playing) {
+          this.media.playbackState = effectivePlaying ? 'playing' : 'paused';
+          if (effectivePlaying) {
             const generation = this.generation;
             this.ready = this.audio.play().catch(error => {
               if (this.active && generation === this.generation && playEpoch === this.playEpoch) this.fail(error);
             });
           } else this.audio.pause();
         }
-        if (!this.pendingSeek && !this.seeking && !s.seekPending && (force || s.revision !== this.revision || this.positionAt === -Infinity
-          || (s.playing && performance.now() - this.positionAt >= 1000))) {
-          this.media.setPositionState({ duration: s.duration, playbackRate: 1,
-            position: Math.max(0, Math.min(s.duration, s.position)) });
-          this.positionAt = performance.now(); this.revision = s.revision;
+        const coalescing = canSeek && Boolean(this.coalescer?.active);
+        const basePosition = canSeek && Number.isFinite(s.seekTarget) ? s.seekTarget : s.position;
+        const optimisticPosition =
+          canSeek && this.coalescer
+            ? this.coalescer.displayPosition(instanceKey, basePosition)
+            : s.position;
+        const seeking = canSeek && (coalescing || !!this.pendingSeek || !!this.seeking || !!s.seekPending);
+        if (seeking && Number.isFinite(optimisticPosition) && (force || this.positionAt === -Infinity)) {
+          this.publishPosition(optimisticPosition);
+        } else if (!seeking && (force || s.revision !== this.revision || this.positionAt === -Infinity
+          || (effectivePlaying && performance.now() - this.positionAt >= 1000))) {
+          this.publishPosition(optimisticPosition);
         }
       } catch (error) { this.fail(error); }
     }
@@ -131,7 +194,8 @@
     retry() { if (this.failed) { this.failed = false; this.sync(); } }
     release() {
       if (!this.active && !this.audio && !this.url) return;
-      this.active = false; this.generation++; this.pendingSeek = null; this.lastSeek = null; this.ready = null;
+      this.active = false; this.generation++; this.instanceKey = null;
+      this.coalescer?.cancel(); this.pendingSeek = null; this.lastSeek = null; this.ready = null;
       if (this.audio) {
         try { this.audio.pause(); this.audio.removeAttribute('src'); this.audio.load(); } catch { /* Element is being discarded. */ }
         this.audio = null;
@@ -143,7 +207,7 @@
       this.trace('system-media-released');
     }
     status() { return { supported: this.supported, active: this.active, failed: this.failed,
-      seekPending: !!this.pendingSeek || !!this.seeking }; }
+      seekPending: Boolean(this.coalescer?.active || this.pendingSeek || this.seeking) }; }
   }
   globalThis.GaplessMacMediaSession = MacMediaSession;
 })();

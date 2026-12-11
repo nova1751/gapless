@@ -69,7 +69,9 @@
     held() { return [...this.entries.values()].reduce((n, entry) => n + entry.size, 0); }
     lookup(ref, source) {
       const hash = source && fingerprint(source);
-      return [...this.entries.values()].find(e => !e.stream?.error && e.requestKey === this.requestKey(ref)
+      return [...this.entries.values()].find(e => !e.stream?.error
+        && !(e.stream && !e.stream.done && (e.stream.cancelled || e.stream.signal?.aborted))
+        && e.requestKey === this.requestKey(ref)
         && (!source || (source.localKey ? localIdentity(source) === e.identity
           : this.exactSize ? this.identity(source) === e.identity && !!e.identity
             : e.hash && hash === e.hash && e.level === source.level))) || null;
@@ -82,18 +84,32 @@
     }
     async obtain(ref, info) {
       const requestKey = this.requestKey(ref);
+      const identity = this.exactSize || info?.localKey
+        ? this.identity(info)
+        : (info ? JSON.stringify([fingerprint(info), info.level]) : null);
+      const pending = this.jobs.get(requestKey);
+      if (pending && !pending.controller.signal.aborted && pending.identity !== identity) {
+        pending.controller.abort('cancelled');
+        for (const e of this.entries.values()) {
+          if (e.requestKey === requestKey && e.stream && !e.stream.done
+            && (e.stream.signal === pending.controller.signal || pending.identity === null || e.identity === pending.identity)) {
+            e.stream.cancelled = true;
+          }
+        }
+      }
       const cached = this.lookup(ref, info);
       if (cached) return cached;
-      const identity = this.exactSize || info?.localKey ? this.identity(info) : null;
-      const pending = this.jobs.get(requestKey);
-      if (pending && !pending.controller.signal.aborted) {
-        if (pending.identity === identity) {
-          const entry = await pending.promise;
-          if (info && !this.exactSize && !info.localKey
-            && (entry.hash !== fingerprint(info) || entry.level !== info.level)) return this.obtain(ref, info);
-          return entry;
+      if (pending && !pending.controller.signal.aborted && pending.identity === identity) {
+        const entry = await pending.promise;
+        if (info && !this.exactSize && !info.localKey
+          && (entry.hash !== fingerprint(info) || entry.level !== info.level)) {
+          if (this.jobs.get(requestKey) === pending) {
+            pending.controller.abort('cancelled');
+            if (entry.stream && !entry.stream.done) entry.stream.cancelled = true;
+          }
+          return this.obtain(ref, info);
         }
-        pending.controller.abort('cancelled');
+        return entry;
       }
       const previousFailure = this.failures.get(requestKey);
       const failure = previousFailure?.identity === identity ? previousFailure : null;

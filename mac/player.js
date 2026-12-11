@@ -303,17 +303,20 @@ plugin.onLoad(() => {
     await nativeSource?.beginClear();
   };
   const position = () => S.current?.owns ? clock.position(S.current) : nativePosition();
+  const instanceKeyOf = c => c ? `${c.serial || 0}:${S.epoch}:${c.id}` : '';
   const media = globalThis.GaplessMacMediaSession && new globalThis.GaplessMacMediaSession({ trace,
-    seek: (id, value) => {
+    seek: (id, value, expectedInstance) => {
       reconcile(); const c = S.current;
       if (!c?.owns || c.id !== id) return;
+      if (expectedInstance && instanceKeyOf(c) !== expectedInstance) return;
       return seekOwned(c, value, `${id}|seek|system-${S.revision + 1}`).then(() => {
         if (S.current === c && c.owns) progress(c, true);
       });
     },
-    cancelSeek: id => {
+    cancelSeek: (id, expectedInstance) => {
       const c = S.current;
-      if (c?.id === id && c.streamPreparation?.purpose === 'seek') {
+      if (c?.id === id && (!expectedInstance || instanceKeyOf(c) === expectedInstance)
+        && c.streamPreparation?.purpose === 'seek') {
         S.revision++; streamControl.cancel(c, 'superseded');
       }
     },
@@ -345,8 +348,11 @@ plugin.onLoad(() => {
       if (row) c.mediaMetadata = webpackRequire()(22).e(row);
     }
     return { owns: true, controlsReady: S.phase !== 'pausing' && S.phase !== 'restoring',
+      canSeek: Boolean(c.owns && S.phase !== 'pausing' && S.phase !== 'restoring'),
+      instanceKey: instanceKeyOf(c),
       canAcquire: S.enabled && ((c.owns && S.phase !== 'restoring') || preparing),
       seekPending: !!(c.pendingOwnedSeek || c.streamPreparation?.purpose === 'seek'),
+      seekTarget: c.pendingOwnedSeek ? c.pendingOwnedSeek.target : null,
       id: c.id, playing: S.phase === 'restoring' ? !!c.recoveryPlaying : S.phase === 'pausing' ? !!c.takeoverPlaying
         : c.owns ? !!(c.playing || (c.loading || c.transitioning) && c.loadIntent) : S.nativePlaying, duration: c.duration,
       position: c.owns ? clock.position(c) : nativePosition(), revision: S.revision, metadata: c.mediaMetadata };
@@ -1531,6 +1537,7 @@ plugin.onLoad(() => {
     }
     if (msg.command === 'audioplayer.pause') {
       c.restoreSnapshot = false; c.loadAt = null;
+      media?.clearSeekGrace?.();
       S.revision++; S.token = p[1] || c.id; stopCurrent('pause'); progress(c, true); emitState(c, 2, S.token); ack(msg);
       c.loadIntent = false; c.transitioning = false; if (c.loading) c.pauseAfterClaimRevision = S.revision;
       trace('pause', { id: c.id, position: clock.position(c) }); return true;

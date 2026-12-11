@@ -1,0 +1,75 @@
+name: CI & Mac Draft Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['mac-v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run unit tests
+        run: node --test tests/unit/*.test.mjs
+      - name: Check JS syntax
+        run: |
+          for f in shared/*.js mac/*.js windows/*.js; do
+            node --check "$f"
+          done
+      - name: Verify Mac release tag matches manifest version
+        if: startsWith(github.ref, 'refs/tags/mac-v')
+        run: |
+          version=$(node -p "require('./mac/manifest.json').version")
+          expected="mac-v${version}"
+          if [ "${GITHUB_REF_NAME}" != "${expected}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match mac/manifest.json version (${expected})"
+            exit 1
+          fi
+      - name: Package Mac plugin and verify bundle syntax
+        run: python3 mac/package.py
+      - name: Upload Mac plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-plugin
+          path: dist/gapless-player-mac-*.plugin
+
+  draft-release:
+    if: startsWith(github.ref, 'refs/tags/mac-v')
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac-plugin
+          path: dist
+      - name: Create Draft GitHub Release with checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          version=$(node -p "require('./mac/manifest.json').version")
+          plugin="dist/gapless-player-mac-${version}.plugin"
+          test -f "$plugin"
+          sha256sum "$plugin" > "${plugin}.sha256"
+          gh release create "$tag" "$plugin" "${plugin}.sha256" \
+            --draft \
+            --title "$tag" \
+            --generate-notes
