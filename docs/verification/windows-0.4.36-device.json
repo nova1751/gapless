@@ -1,0 +1,99 @@
+{
+  "date": "2026-12-13",
+  "branch": "feat/windows-0.4.36-hardening",
+  "commit": "98847b5",
+  "platform": "windows",
+  "version": "0.4.36",
+  "client": "3.1.45.205680 x64",
+  "host": "BetterNCM 1.3.4",
+  "packageSha256": "E7B106B7CFE4FAA78A5B09860AD30E64F847F89EF6F6353A44612C9FDFACD284",
+  "runtimeFilesMatchPackage": {
+    "manifest.json": true,
+    "main.js": true,
+    "startup_script.js": true
+  },
+  "startup": {
+    "loaded": true,
+    "selectorConnected": true,
+    "menuMounted": true,
+    "supportsRandom": true,
+    "webCodecsAudioDecoderAvailable": false
+  },
+  "tests": {
+    "completeCacheFlacLoad": {
+      "passed": true,
+      "sourceKind": "native-cache",
+      "coldLoadMs": 767,
+      "warmMemoryHitLoadMs": 14,
+      "firstOutputEstimateMs": 68,
+      "nativeFallback": false
+    },
+    "uncachedFlacColdLoadAndFill": {
+      "passed": true,
+      "sourceKind": "native-fetch",
+      "resourceMs": 1367,
+      "loadMs": 1599,
+      "initialBatches": 1,
+      "startWindowFillObserved": true,
+      "fillProgressBeforeBytes": 13894140,
+      "fillProgressAfterBytes": 17651200,
+      "inFillWindowAfter20s": false,
+      "sessionFailed": 0,
+      "sessionStopFailed": 0,
+      "nativeFallback": false
+    },
+    "uncachedRangeSeeksAndPausedSeek": {
+      "passed": true,
+      "seek1TargetSeconds": 75,
+      "seek1ReadyMs": 1336,
+      "seek2TargetSeconds": 130,
+      "seek2ReadyMs": 1645,
+      "pausedSeekTargetSeconds": 90,
+      "pausedSeekReadyMs": 48,
+      "activeNodesWhilePaused": 0,
+      "owns": true,
+      "nativeFallback": false
+    },
+    "nearEndSeekWithinLastSecond": {
+      "passed": true,
+      "targetBeforeRewind": "duration - 0.8s",
+      "rewindTargetSeconds": 40,
+      "sameTrackRetained": true,
+      "stayedPlaying": true,
+      "nativeFallback": false
+    },
+    "naturalGaplessTransition": {
+      "passed": true,
+      "scheduledGapFrames": 0,
+      "claimDelayMs": 377,
+      "ownsAfterClaim": true,
+      "nativeFallback": false
+    },
+    "toggleDisableRestoreAndReenable": {
+      "passed": true,
+      "ownsAfterDisable": false,
+      "nativeMutedAfterDisable": false,
+      "activeNodesAfterDisable": 0,
+      "restoredPlaying": true,
+      "enabledAfterReenable": true
+    },
+    "standardAndExhighFormatProbe": {
+      "passed": true,
+      "observedServerFormat": "m4a",
+      "handledByNativeCleanly": true,
+      "note": "All sampled tracks at 128k (standard) and 320k (exhigh) on Windows 3.1.45.205680 were served as m4a (AAC) by NetEase and routed cleanly to native playback without errors."
+    }
+  },
+  "restoration": {
+    "qualityReg": 1999,
+    "mode": "playCycle",
+    "paused": true,
+    "pluginEnabled": true,
+    "normalModeRestarted": true
+  },
+  "limits": [
+    "NetEase Windows 3.1.45.205680 embedded Chromium does not expose WebCodecs AudioDecoder; any mp3 stream falls back to OfflineAudioContext.decodeAudioData.",
+    "All sampled 128k/320k tracks on this account/client returned m4a (AAC) rather than mp3, so online mp3 backfill was not triggered live in this run.",
+    "No acoustic/loopback audio recording or forced network-timeout fault injection was performed in this run."
+  ]
+}
