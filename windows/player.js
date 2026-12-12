@@ -88,9 +88,10 @@ plugin.onLoad(async () => {
     const bridgeWindow = new globalThis.GaplessBridgeWindow();
     const enabled = () => modeEnabled;
     const seekReplies = [];
+    const bufferedRecoverySeeks = new Set();
     let current, selected, claim, switchIn, restoring, handback, nativeGate;
     const gateKey = "gapless-windows-native-gain-v1";
-    let revision = 0, serial = 0, customOutput = bridge.customOutput;
+    let revision = 0, seekRevision = 0, serial = 0, customOutput = bridge.customOutput;
     let reportedSettings, hostStopAt;
     const getSnapshot = () => source.snapshot(native, current, enabled());
     diagnosticState = () => {
@@ -219,7 +220,9 @@ plugin.onLoad(async () => {
     }
 
     const resources = new globalThis.GaplessStreamingResources({
-      trace, readCache: async (ref, info, signal, full) => {
+      trace,
+      getPosition: entry => (current?.owns && current.entry === entry ? clock.position(current) : null),
+      readCache: async (ref, info, signal, full) => {
         if (!nativeBytes) return nativeCache.read(ref, info, signal, full);
         if (full) throw new Error('native-only-cache-index-required');
         try { return await nativeBytes.open(info, signal, () => source.trackId(info) === source.trackId(current?.info)
@@ -372,9 +375,11 @@ plugin.onLoad(async () => {
       window.addEventListener('blur', endSliderInteraction);
     }
     let lastProgress = 0;
-    const progressSuppressed = c => !!(c.pendingStreamSeek || seekReplies.length || sliderInteracting || performance.now() < sliderReleaseUntil);
+    const sliderActive = () => !!(sliderInteracting || performance.now() < sliderReleaseUntil);
+    const progressSuppressed = c => !!(c.pendingStreamSeek || seekReplies.length || sliderActive());
     const progress = (c, force = false) => {
       if (current !== c || !c.owns || (!c.playing && !force)) return;
+      if (sliderActive()) return;
       if (!force && progressSuppressed(c)) return;
       lastProgress = performance.now();
       event('PlayProgress', [c.id, Number(clock.position(c)).toFixed(3), '1.0000', force]);
@@ -391,8 +396,8 @@ plugin.onLoad(async () => {
         return result[1];
       } finally { waiter.dispose(); }
     }
-    function completeSeek(c, callback, mark, target, failed = false, requestRevision = revision, nativeResult = false) {
-      seekReplies.push({ c, callback, mark, target, revision: requestRevision, failed, nativeResult });
+    function completeSeek(c, callback, mark, target, failed = false, requestSeekRevision = seekRevision, nativeResult = false) {
+      seekReplies.push({ c, callback, mark, target, seekRevision: requestSeekRevision, failed, nativeResult });
       if (seekReplies.length === 1) deliverSeek();
     }
     function startSeekRange(c, target) {
@@ -417,11 +422,11 @@ plugin.onLoad(async () => {
       const request = c?.pendingStreamSeek;
       if (!request || request.finished) return;
       request.finished = true; c.pendingStreamSeek = null;
-      if (!request.resume) completeSeek(c, request.callback, request.mark, request.target, true, request.revision);
+      if (!request.resume) completeSeek(c, request.callback, request.mark, request.target, true, request.seekRevision);
     }
     async function seekWhenReady(c, callback, mark, target, resume = false) {
       cancelPendingSeek(c);
-      const request = c.pendingStreamSeek = { callback, mark, target, revision, finished: false, resume };
+      const request = c.pendingStreamSeek = { callback, mark, target, seekRevision, finished: false, resume };
       const began = performance.now(), entry = c.entry;
       startSeekRange(c, target);
       const valid = () => current === c && c.owns && enabled() && !restoring
@@ -449,7 +454,7 @@ plugin.onLoad(async () => {
         request.finished = true;
         if (resume) {
           if (c.playing && c.intent === true) { stateEvent(c, mark, 1); progress(c, true); }
-        } else completeSeek(c, callback, mark, target, false, request.revision);
+        } else completeSeek(c, callback, mark, target, false, request.seekRevision);
         trace('stream-seek-ready', { id: source.trackId(c.info), target, waitMs: Math.round(performance.now() - began) });
       } catch (error) {
         if (!request.finished) {
@@ -464,7 +469,7 @@ plugin.onLoad(async () => {
             } catch (failure) { trace('seek-recovery-failed', { reason: failure.message }); }
           }
           if (!resume) completeSeek(c, callback, mark, target,
-            !recoverRequest || !c.recoverySucceeded, request.revision, recoverRequest);
+            !recoverRequest || !c.recoverySucceeded, request.seekRevision, recoverRequest);
         }
       }
     }
@@ -484,9 +489,9 @@ plugin.onLoad(async () => {
       setTimeout(() => {
         try {
           const same = current === c && (c.owns || item.nativeResult && c.recoverySucceeded && !restoring);
-          const valid = !item.failed && same && revision === item.revision;
+          const valid = !item.failed && same && seekRevision === item.seekRevision;
           event('Seek', [c.id, item.mark, valid ? 0 : -1, same && !valid ? currentPosition(c) : item.target]);
-          if (valid && c.playing) progress(c, true);
+          if (valid) progress(c, true);
         } finally {
           seekReplies.shift();
           if (seekReplies.length) setTimeout(deliverSeek, 0);
@@ -943,47 +948,93 @@ plugin.onLoad(async () => {
 
     async function recover(c, reason, playIntent, seekTarget) {
       if (current !== c) return;
+      if (handback?.c === c) {
+        const pending = handback; pending.cancelled = true; revision++;
+        const existingSeek = c.pendingStreamSeek && !c.pendingStreamSeek.finished ? c.pendingStreamSeek : null;
+        const incomingTarget = Number.isFinite(seekTarget) ? seekTarget : existingSeek?.target;
+        const incomingPlay = playIntent ?? (existingSeek ? (c.intent ?? c.playing) : undefined);
+        const prev = c.pendingRecovery;
+        c.pendingRecovery = {
+          reason,
+          playIntent: incomingPlay !== undefined ? incomingPlay : prev?.playIntent,
+          seekTarget: Number.isFinite(incomingTarget) ? incomingTarget : prev?.seekTarget,
+          revision,
+          seekRevision,
+        };
+        await pending.promise;
+        if (current === c && c.owns && c.pendingRecovery) {
+          const rec = c.pendingRecovery;
+          c.pendingRecovery = null;
+          return recover(
+            c,
+            rec.reason,
+            revision === rec.revision ? rec.playIntent : undefined,
+            seekRevision === rec.seekRevision ? rec.seekTarget : undefined,
+          );
+        }
+        return;
+      }
+      c.pendingRecovery = null;
+      const pendingSeek = c.pendingStreamSeek && !c.pendingStreamSeek.finished ? c.pendingStreamSeek : null;
+      const adoptPendingSeek = Boolean(pendingSeek && !pendingSeek.resume && !Number.isFinite(seekTarget));
+      const effectiveSeekTarget = Number.isFinite(seekTarget) ? seekTarget : pendingSeek?.target;
+      const effectivePlayIntent = playIntent ?? (pendingSeek ? (c.intent ?? c.playing) : undefined);
       c.firstOutputLoadAt = null;
       clearRetiredFills();
       cacheQueue?.clear();
-      cancelPendingSeek(c);
+      if (adoptPendingSeek) {
+        c.seekRangeController?.abort();
+        if (c.entry?.stream) c.entry.stream.priorityTarget = null;
+        pendingSeek.finished = true;
+        c.pendingStreamSeek = null;
+      } else {
+        cancelPendingSeek(c);
+      }
       clearRecent();
-      if (current === c && c.loading) { c.rejectLoadReason = reason; resources.retain([]); return; }
-      if (handback?.c === c) {
-        const pending = handback; pending.cancelled = true; revision++;
-        await pending.promise;
-        if (current === c && c.owns) return recover(c, reason, playIntent, seekTarget);
+      if (current === c && c.loading) {
+        if (adoptPendingSeek) completeSeek(c, pendingSeek.callback, pendingSeek.mark, pendingSeek.target, true, pendingSeek.seekRevision);
+        c.rejectLoadReason = reason; resources.retain([]); return;
+      }
+      if (restoring || current !== c || !c.owns) {
+        if (adoptPendingSeek) completeSeek(c, pendingSeek.callback, pendingSeek.mark, pendingSeek.target, true, pendingSeek.seekRevision);
         return;
       }
-      if (restoring || current !== c || !c.owns) return;
       restoring = c;
       c.recoverySucceeded = false;
       const valid = () => current === c && restoring === c;
       // Controls may arrive during native preparation or gain restoration.
       // Install their queues before the first await and never overwrite them.
-      c.recoverySeeks = [];
+      c.recoverySeeks = adoptPendingSeek
+        ? [{ callback: pendingSeek.callback, mark: pendingSeek.mark, position: pendingSeek.target, seekRevision: pendingSeek.seekRevision }]
+        : [];
+      const settledRecoverySeeks = [];
       c.queuedTransport = null;
-      if (c.nativePreparing) { try { await c.nativePreparing; } catch {} }
-      if (!valid()) { if (restoring === c) restoring = null; return; }
-      await releaseNativeGate().catch(bridge.report);
-      if (!valid()) { if (restoring === c) restoring = null; return; }
-      const position = Number.isFinite(seekTarget) ? Math.max(0, Math.min(c.duration - 0.001, seekTarget))
-        : c.playing && clock.ctx?.state === 'running' ? clock.outputPosition(c) : currentPosition(c);
-      const desired = playIntent ?? c.playing;
-      const heardBefore = currentPlayed(c);
-      const audioHeardBefore = c.nativeAudioHeard + clock.heard(c);
-      cancelCandidate();
-      visual.stop();
-      clock.stop(c);
-      void clock.close().catch(bridge.report);
-      const retainCurrent = temporaryBridge && /^bridge-/.test(reason);
-      resources.retain(retainCurrent ? [makeRef(c.info, getSnapshot() || c.environment)] : []);
-      const sourceError = c.entry?.stream?.error;
-      if (!retainCurrent) c.entry = null;
-      c.owns = false;
-      c.blocked = true;
-      trace('restore', { reason, position, desired, sourceError });
+      let desired = effectivePlayIntent ?? c.playing;
       try {
+        if (c.nativePreparing) { try { await c.nativePreparing; } catch {} }
+        if (!valid()) return;
+        await releaseNativeGate().catch(bridge.report);
+        if (!valid()) return;
+        const safeOutputPos = () => {
+          try { return clock.outputPosition(c); }
+          catch { return currentPosition(c); }
+        };
+        const position = Number.isFinite(effectiveSeekTarget) ? Math.max(0, Math.min(c.duration - 0.001, effectiveSeekTarget))
+          : c.playing && clock.ctx?.state === 'running' ? safeOutputPos() : currentPosition(c);
+        desired = effectivePlayIntent ?? c.playing;
+        const heardBefore = currentPlayed(c);
+        const audioHeardBefore = c.nativeAudioHeard + clock.heard(c);
+        cancelCandidate();
+        visual.stop();
+        clock.stop(c);
+        void clock.close().catch(bridge.report);
+        const retainCurrent = temporaryBridge && /^bridge-/.test(reason);
+        resources.retain(retainCurrent ? [makeRef(c.info, getSnapshot() || c.environment)] : []);
+        const sourceError = c.entry?.stream?.error;
+        if (!retainCurrent) c.entry = null;
+        c.owns = false;
+        c.blocked = true;
+        trace('restore', { reason, position, desired, sourceError });
         if (!c.nativeLoaded) {
           const loaded = await requestEvent('load', [c.id, c.info], 'Load',
             args => String(args[0]) === c.id);
@@ -997,25 +1048,34 @@ plugin.onLoad(async () => {
           c.nativeCarry = heardBefore - Number(baseline.playedTime);
           c.nativeAudioCarry = audioHeardBefore - Number(baseline.playedAudioTime ?? baseline.playedTime);
         }
-        async function seekNative(position, mark) {
-          c.recoverySeekMark = c.recoverySeeks[0]?.mark === mark ? null : mark;
+        async function seekNative(position, mark, queuedSeek = null) {
+          c.recoverySeekMark = queuedSeek ? null : mark;
+          bufferedRecoverySeeks.add(mark);
+          if (bufferedRecoverySeeks.size > 64) {
+            bufferedRecoverySeeks.delete(bufferedRecoverySeeks.values().next().value);
+          }
           const result = await requestEvent('seek', [c.id, mark, position], 'Seek',
-            args => String(args[0]) === c.id && String(args[1]) === mark);
+            args => {
+              const matched = String(args[0]) === c.id && String(args[1]) === mark;
+              if (matched && queuedSeek) queuedSeek.nativeReported = true;
+              return matched;
+            });
           if (Number(result[2]) !== 0) throw new Error('native-seek-failed');
+          return result;
         }
         let target = position;
-        if (position > 0 && !c.recoverySeeks.length) await seekNative(position, token(c.id, 'seek'));
+        if ((position > 0 || Number.isFinite(effectiveSeekTarget)) && !c.recoverySeeks.length) {
+          await seekNative(position, token(c.id, 'seek'));
+        }
         let play = false;
         while (valid()) {
           const seek = c.recoverySeeks[0];
           if (seek) {
-            reply(seek.callback);
-            seek.callback = null;
-            await new Promise(resolve => setTimeout(resolve, 0));
-            if (!valid()) break;
-            await seekNative(seek.position, seek.mark);
-            c.recoverySeeks.shift();
-            target = seek.position;
+            const result = await seekNative(seek.position, seek.mark, seek);
+            if (c.recoverySeeks[0] === seek) c.recoverySeeks.shift();
+            const landed = Number.isFinite(Number(result?.[3])) ? Number(result[3]) : seek.position;
+            settledRecoverySeeks.push({ ...seek, position: landed });
+            target = landed;
             continue;
           }
           const transport = c.queuedTransport;
@@ -1048,7 +1108,12 @@ plugin.onLoad(async () => {
         const pending = c.recoverySeeks;
         c.recoverySeeks = [];
         if (restoring === c) restoring = null;
-        for (const seek of pending) completeSeek(c, seek.callback, seek.mark, seek.position, true);
+        for (const seek of settledRecoverySeeks) {
+          completeSeek(c, seek.callback, seek.mark, seek.position, !c.recoverySucceeded, seek.seekRevision, true);
+        }
+        for (const seek of pending) {
+          completeSeek(c, seek.callback, seek.mark, seek.position, true, seek.seekRevision);
+        }
       }
     }
 
@@ -1076,6 +1141,18 @@ plugin.onLoad(async () => {
       if (name === 'audioplayer.onAudioDeviceChanged') {
         customOutput = true;
         if (c?.owns) void recover(c, 'device-changed');
+      }
+      if (name === 'audioplayer.onSeek' && bufferedRecoverySeeks.has(args[1])) {
+        if (c && String(args[0]) === c.id) {
+          c.nativeReports = [];
+          c.pendingNativeSeeks.delete(args[1]);
+          c.lastSeek = performance.now();
+          if (restoring === c && Number(args[2]) === 0) {
+            c.nativePosition = Number(args[3]);
+            c.progressAt = performance.now();
+          }
+        }
+        return true;
       }
       if (!c || String(args[0]) !== c.id) return false;
       // The UI already accepted this instance at the boundary. A second Load
@@ -1385,7 +1462,7 @@ plugin.onLoad(async () => {
             if (selected?.info && matchingBoundary(selected, getSnapshot()))
               warmNext = makeRef(source.sourceInfo(selected.info, selected.row), selected.snapshot);
           } catch { /* Invalid next-file metadata must not skip current Stop. */ }
-          revision++; cancelPendingSeek(c); cancelCandidate(); visual.stop(); clock.stop(c);
+          revision++; seekRevision++; cancelPendingSeek(c); cancelCandidate(); visual.stop(); clock.stop(c);
           resources.retain([makeRef(c.info, c.environment || getSnapshot()), warmNext]);
           c.offset = 0; c.heard = 0; c.nativeHeard = 0; c.nativeAudioHeard = 0;
           hostStopAt = stopAt;
@@ -1410,16 +1487,22 @@ plugin.onLoad(async () => {
       if (id !== c.id && !sourceControl && !loadingControl) return false;
       const play = name === 'audioplayer.play', pause = name === 'audioplayer.pause', seek = name === 'audioplayer.seek';
       if (play || pause || seek) {
+        if (seek && claim?.previous === c) {
+          // Ignore a delayed seek for the already-ended predecessor so it does not kill the audible successor.
+          completeSeek(c, callback, args[1], Number(args[2]) || 0, true);
+          return true;
+        }
         if (play || seek) resetFillRetry(c);
         if (play) { c.replaying = !!c.stopped; c.stopped = false; hostStopAt = null; }
         if (pause) c.firstOutputLoadAt = null;
         if (claim?.previous === c) clearClaim();
         revision++;
+        if (seek) seekRevision++;
         if (!seek) c.intent = play;
         else { c.lastSeek = performance.now(); sliderInteracting = false; sliderReleaseUntil = 0; }
       }
       if (restoring === c && (play || pause || seek)) {
-        if (seek) c.recoverySeeks.push({ callback, mark: String(args[1]), position: Math.max(0, Number(args[2]) || 0) });
+        if (seek) c.recoverySeeks.push({ callback, mark: String(args[1]), position: Math.max(0, Number(args[2]) || 0), seekRevision });
         else {
           c.queuedTransport = { play };
           reply(callback);
@@ -1525,7 +1608,7 @@ plugin.onLoad(async () => {
           clock.stop(selected?.track);
           if (selected) selected.track = null;
           if (temporaryBridge) c.handbackRequested = true;
-          const wasPlaying = c.playing;
+          const wasPlaying = c.playing || Boolean(c.pendingStreamSeek && !c.pendingStreamSeek.finished && c.intent === true);
           const target = Math.max(0, Math.min(Number(args[2]) || 0, c.duration - 0.001));
           c.prepareAfter = 0; c.prepareAttempts = 0;
           c.entry?.stream?.ensureController?.abort();
@@ -1539,8 +1622,10 @@ plugin.onLoad(async () => {
           // continuation; cancelling the previous request must not strand it.
           if (c.entry?.stream && !c.entry.stream.done && target * c.entry.spec.rate >= c.entry.stream.decodedFrames)
             startSeekRange(c, target);
-          if (wasPlaying) clock.seek(c, target);
-          else { clock.stop(c); c.offset = target; }
+          if (wasPlaying) {
+            if (c.playing && c.node) clock.seek(c, target);
+            else clock.start(c, clock.ctx.currentTime + 0.01, target);
+          } else { clock.stop(c); c.offset = target; }
           completeSeek(c, callback, mark, target);
         }
         return true;
@@ -1706,7 +1791,7 @@ plugin.onLoad(async () => {
           sliderInteracting = false; sliderReleaseUntil = 0;
           clearRetiredFills(); cacheQueue?.clear();
           resources.songCache.clear();
-          cancelPendingSeek(current);
+          if (!(current?.owns && !current.loading)) cancelPendingSeek(current);
           preparedPairs.clear();
           clearRecent();
           if (current?.loading) { resources.retain([]); }

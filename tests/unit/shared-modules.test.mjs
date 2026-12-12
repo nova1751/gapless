@@ -146,13 +146,13 @@ test('GaplessMediaSeekCoalescer coalesces fastSeek drags, preserves optimistic p
   }
   await new Promise((r) => setImmediate(r));
   assert.equal(commits.length, commitsBefore + 1);
-  clock += 800;
+  clock += 100;
   const dupAccepted = coalescer.request({
     id: 't1',
     instanceKey: '2:1:t1',
     target: 80,
     duration: 200,
-    currentPosition: 40,
+    currentPosition: 80.1,
     fastSeek: false,
   });
   assert.equal(dupAccepted, false);
@@ -649,5 +649,403 @@ test('GaplessMacMediaSession avoids 1s setPositionState heartbeats during steady
   assert.equal(positions.length, 9);
   assert.equal(positions[8].duration, 205);
 
+  // Mid-track frozen clock (clockRunning=true, position stuck at published anchor) triggers drift republish.
+  now += 600;
+  session.sync(false);
+  assert.equal(positions.length, 10);
+  assert.equal(positions[9].position, 50.4);
+
+  // Track switch with missing metadata clears previous title/cover even if requestSeek ran before sync.
+  now += 200;
+  state = { ...state, id: '101', instanceKey: '2:1:101', position: 0, revision: 7, metadata: null };
+  session.requestSeek(10, true);
+  session.sync(false);
+  assert.equal(fakeMedia.metadata, null);
+
   session.release();
+});
+
+test('MediaSeekCoalescer allows clicking back after timer commit advances and triggers idle on already-at-target', async () => {
+  const ctx = loadModule('shared/media-seek-coalescer.js');
+  const MediaSeekCoalescer = ctx.GaplessMediaSeekCoalescer;
+  let clock = 1000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const commits = [];
+  const optimistic = [];
+
+  const coalescer = new MediaSeekCoalescer({
+    fastSeekCommitMs: 180,
+    now: () => clock,
+    setTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, at: clock + ms });
+      return id;
+    },
+    clearTimer: (id) => timers.delete(id),
+    onCommit: async (id, value) => {
+      commits.push({ id, value });
+    },
+    onOptimisticPosition: (key, value) => {
+      optimistic.push([key, value]);
+    },
+  });
+
+  // 1) Scrub to 60s, let 180ms timer commit it.
+  coalescer.request({ id: 't1', instanceKey: '1:1:t1', target: 60, duration: 200, currentPosition: 20, fastSeek: true });
+  clock += 180;
+  for (const [tid, entry] of [...timers]) {
+    if (entry.at <= clock) {
+      timers.delete(tid);
+      entry.fn();
+    }
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(commits.length, 1);
+
+  // Immediate trailing release at 120ms (playback moved 0.12s) is deduplicated as the same drag's release.
+  clock += 120;
+  const trailingRelease = coalescer.request({ id: 't1', instanceKey: '1:1:t1', target: 60, duration: 200, currentPosition: 60.12, fastSeek: false });
+  assert.equal(trailingRelease, false);
+  assert.equal(commits.length, 1);
+
+  // Fresh scrub to 70s -> timer commits -> 400ms later playback at 70.4s -> clicking back to 70s must NOT be swallowed.
+  coalescer.request({ id: 't1', instanceKey: '1:1:t1', target: 70, duration: 200, currentPosition: 60.5, fastSeek: true });
+  clock += 180;
+  for (const [tid, entry] of [...timers]) {
+    if (entry.at <= clock) {
+      timers.delete(tid);
+      entry.fn();
+    }
+  }
+  await new Promise((r) => setImmediate(r));
+  assert.equal(commits.length, 2);
+  clock += 400;
+  const accepted = coalescer.request({ id: 't1', instanceKey: '1:1:t1', target: 70, duration: 200, currentPosition: 70.4, fastSeek: false });
+  assert.equal(accepted, true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(commits.length, 3);
+
+  // 2) Already-at-target seek must emit idle (null, null) instead of leaving onSeekStart active.
+  optimistic.length = 0;
+  clock += 200;
+  const noop = coalescer.request({ id: 't1', instanceKey: '1:1:t1', target: 61.0, duration: 200, currentPosition: 61.0, fastSeek: false });
+  assert.equal(noop, false);
+  assert.deepEqual(optimistic.at(-1), [null, null]);
+});
+
+test('GaplessCacheWorker times out stalled worker calls instead of hanging forever', async () => {
+  let terminated = false;
+  class SilentWorker {
+    postMessage() {}
+    terminate() {
+      terminated = true;
+    }
+  }
+  const ctx = loadModule('shared/cache-worker.js', {
+    Worker: SilentWorker,
+    gaplessCacheWorkerSource: 'self.onmessage = () => {};',
+    URL: { createObjectURL: () => 'blob:worker', revokeObjectURL() {} },
+    Blob: globalThis.Blob,
+  });
+  const controller = new AbortController();
+  const worker = ctx.GaplessCacheWorker.create('0'.repeat(32), 16, controller.signal, 30);
+  assert.ok(worker);
+  await assert.rejects(() => worker.transform(new Uint8Array([1, 2, 3, 4])), /cache-worker-timeout/);
+  assert.equal(terminated, true);
+
+  // Already-aborted signal must return null without instantiating a Worker.
+  let spawned = 0;
+  const ctx2 = loadModule('shared/cache-worker.js', {
+    Worker: class {
+      constructor() { spawned++; }
+    },
+    gaplessCacheWorkerSource: 'self.onmessage = () => {};',
+    URL: { createObjectURL: () => 'blob:worker', revokeObjectURL() {} },
+    Blob: globalThis.Blob,
+  });
+  const aborted = new AbortController();
+  aborted.abort();
+  assert.equal(ctx2.GaplessCacheWorker.create('0'.repeat(32), 16, aborted.signal, 30), null);
+  assert.equal(spawned, 0);
+});
+
+test('GaplessStreamingResources uses live position for timeout runway and extends FLAC metadata past 32 KiB', async () => {
+  const ctx = loadModule('shared/audio-resources.js', {
+    Response: globalThis.Response,
+    MessageChannel: class {
+      constructor() {
+        this.port1 = {};
+        this.port2 = { postMessage() {} };
+      }
+    },
+  });
+  ctx.GaplessPlaybackClock = class {};
+  ctx.GaplessSongCache = class {
+    constructor() { this.bytes = 0; }
+    put() {}
+    read(_k, a, b, fn, sig) { return fn(a, b, sig); }
+  };
+  vm.runInContext(fs.readFileSync(path.join(root, 'windows/seek-range.js'), 'utf8'), ctx, { filename: 'windows/seek-range.js' });
+  vm.runInContext(fs.readFileSync(path.join(root, 'windows/streaming.js'), 'utf8'), ctx, { filename: 'windows/streaming.js' });
+
+  // 1) Stale runway check: refill starts at 1s, times out when live playback is at 8.5s with only 0.5s buffered -> must fail, not retry.
+  let livePos = 1;
+  let rejectPrepare;
+  const origPrepare = ctx.GaplessSeekRange.prepare;
+  const origUntil = ctx.GaplessSeekRange.until;
+  ctx.GaplessSeekRange.until = () => 900; // 9.0s at 100 Hz
+  ctx.GaplessSeekRange.prepare = () => new Promise((_, r) => { rejectPrepare = r; });
+
+  const resources = new ctx.GaplessStreamingResources({
+    indexedReadAheadSeconds: 16,
+    getPosition: () => livePos,
+    trace: () => {},
+  });
+  const entry = { id: '1', stream: { indexed: true }, spec: { rate: 100, channels: 2 }, buffer: { length: 9999 } };
+  resources.ensure(entry, livePos);
+  livePos = 8.5;
+  rejectPrepare(new Error('native-only-cache-read-timeout'));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(entry.stream.error, 'native-only-cache-read-timeout');
+
+  // 2) FLAC with 48 KiB padding/picture block before SEEKTABLE extends metadata past 32 KiB via seekRange.
+  ctx.GaplessSeekRange.until = () => 44100; // >= 0.75s ready
+  ctx.GaplessSeekRange.prepare = async () => {};
+  const padLen = 48 * 1024;
+  const seekTableLen = 18;
+  const totalMeta = 4 + (4 + 34) + (4 + padLen) + (4 + seekTableLen);
+  const fileSize = totalMeta + 65536;
+  const file = new Uint8Array(fileSize);
+  file.set([0x66, 0x4c, 0x61, 0x43], 0); // fLaC
+  // STREAMINFO (not last, len 34)
+  file[4] = 0x00; file[5] = 0; file[6] = 0; file[7] = 34;
+  const sv = new DataView(file.buffer, 8, 34);
+  sv.setUint16(0, 4096, false);
+  sv.setUint16(2, 4096, false);
+  // 44100 Hz, 2ch, 16-bit, 88200 samples
+  file[8 + 10] = (44100 >> 12) & 0xff;
+  file[8 + 11] = (44100 >> 4) & 0xff;
+  file[8 + 12] = ((44100 & 0x0f) << 4) | (1 << 1) | ((15 >> 4) & 1);
+  file[8 + 13] = ((15 & 0x0f) << 4);
+  sv.setUint32(14, 88200, false);
+  // PADDING block (type 1, not last, 48 KiB)
+  let off = 42;
+  file[off] = 0x01;
+  file[off + 1] = (padLen >> 16) & 0xff;
+  file[off + 2] = (padLen >> 8) & 0xff;
+  file[off + 3] = padLen & 0xff;
+  off += 4 + padLen;
+  // SEEKTABLE block (type 3, last, 18 bytes: sample 0, offset 0)
+  file[off] = 0x83;
+  file[off + 1] = 0; file[off + 2] = 0; file[off + 3] = 18;
+  // Restore real index/prepare check:
+  ctx['flac-decoder'] = { FLACDecoder: class {} };
+  ctx.AudioBuffer = class AudioBuffer {
+    constructor(opts) { this.length = opts.length; this.sampleRate = opts.sampleRate; this.numberOfChannels = opts.numberOfChannels; }
+  };
+  let extendedReads = 0;
+  const res2 = new ctx.GaplessStreamingResources({ trace: () => {} });
+  const job = { ref: { id: '2', level: 'lossless', account: 'a' }, identity: 'id2', controller: new AbortController(), reserve: 0 };
+  const source = { audioFormat: 'flac', size: fileSize, level: 'lossless', url: 'https://example.test/art.flac', md5: 'a'.repeat(32) };
+  const input = {
+    kind: 'network',
+    partial: true,
+    response: new Response(file.subarray(0, 32768), {
+      status: 206,
+      headers: { 'content-range': `bytes 0-32767/${fileSize}` },
+    }),
+    seekRange: async (a, b) => {
+      extendedReads++;
+      return file.subarray(a, b);
+    },
+  };
+  const indexedEntry = await res2.decodeInput(job, source, input);
+  assert.equal(indexedEntry.stream.indexed, true);
+  assert.ok(extendedReads >= 1);
+  assert.equal(indexedEntry.stream.seekPoints[0].offset, totalMeta);
+
+  ctx.GaplessSeekRange.prepare = origPrepare;
+  ctx.GaplessSeekRange.until = origUntil;
+});
+
+test('GaplessMacMediaSession routes seekto cleanly when canSeek is enabled in native phase', async () => {
+  const handlers = new Map();
+  const positions = [];
+  let playbackState = 'none';
+  const ctx = loadModule('shared/media-seek-coalescer.js', {
+    URL: { createObjectURL: () => 'blob:carrier', revokeObjectURL() {} },
+    Blob: class { constructor(parts) { this.parts = parts; } },
+    Audio: class {
+      constructor() { this.paused = true; this.loop = false; }
+      play() { this.paused = false; return Promise.resolve(); }
+      pause() { this.paused = true; }
+      removeAttribute() {}
+      load() {}
+    },
+    MediaMetadata: class { constructor(info) { Object.assign(this, info); } },
+    navigator: {
+      mediaSession: {
+        metadata: null,
+        get playbackState() { return playbackState; },
+        set playbackState(v) { playbackState = v; },
+        setPositionState(s) { positions.push(s); },
+        setActionHandler(name, fn) { if (fn) handlers.set(name, fn); else handlers.delete(name); },
+      },
+    },
+  });
+  vm.runInContext(fs.readFileSync(path.join(root, 'mac/media-session.js'), 'utf8'), ctx, { filename: 'mac/media-session.js' });
+
+  let snap = {
+    owns: true,
+    id: '2670863319',
+    instanceKey: '1:2:2670863319',
+    playing: true,
+    clockRunning: true,
+    canSeek: true,
+    seekPending: false,
+    seekPlaying: false,
+    duration: 232,
+    position: 12,
+    revision: 1,
+    metadata: { songName: 'Baptized In Fear', artistName: 'The Weeknd', albumName: 'Hurry Up Tomorrow' },
+  };
+  const seekCalls = [];
+  const ms = new ctx.GaplessMacMediaSession({
+    snapshot: () => snap,
+    seek: async (id, value) => {
+      seekCalls.push({ id, value });
+      snap = { ...snap, position: value, revision: snap.revision + 1 };
+      return true;
+    },
+    transport: () => {},
+    trace: () => {},
+  });
+  ms.sync(true);
+  assert.equal(playbackState, 'playing');
+
+  // Simulate macOS Control Center seekto while playing natively (canSeek: true)
+  handlers.get('seekto')({ seekTime: 140, fastSeek: false });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(seekCalls, [{ id: '2670863319', value: 140 }]);
+  assert.equal(playbackState, 'playing');
+  assert.equal(positions.at(-1).position, 140);
+  ms.release();
+});
+
+test('MacNativeCache rejects post-clear stat in hasComplete, rejects holey idx!, and detects same-size file replacement across ranges', async () => {
+  const hash = 'a'.repeat(32);
+  let lastMod = 1000;
+  let resolveStat;
+  let deferFirstStat = true;
+  let idxContent = null;
+  const ctx = loadModule('windows/cache-coverage.js', {
+    Response: globalThis.Response,
+    URL: globalThis.URL,
+    TextDecoder: globalThis.TextDecoder,
+    BETTERNCM_API_PATH: 'http://127.0.0.1:9000/api',
+    BETTERNCM_API_KEY: 'test-key',
+    MessageChannel: class {
+      constructor() {
+        this.port1 = {};
+        this.port2 = { postMessage() {} };
+      }
+    },
+    fetch: async (url, init) => {
+      const href = String(url);
+      if (href.endsWith('/native/app.datapath')) {
+        return new Response(JSON.stringify({ ok: true, value: '/Users/test/Library/Application Support/BetterNCM-mac' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (href.endsWith('/native/fs.getProperties')) {
+        const reqPath = JSON.parse(init?.body || '[]')[0] || '';
+        if (reqPath.endsWith('.idx!')) {
+          if (idxContent === null) {
+            return new Response(JSON.stringify({ ok: false, value: null }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ ok: true, value: { type: 'file', size: idxContent.length, lastModified: lastMod } }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (reqPath.endsWith('.idx')) {
+          return new Response(JSON.stringify({ ok: false, value: null }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (deferFirstStat) {
+          deferFirstStat = false;
+          await new Promise((r) => { resolveStat = r; });
+        }
+        return new Response(JSON.stringify({ ok: true, value: { type: 'file', size: 16, lastModified: lastMod } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (href.includes('idx')) {
+        const bytes = new TextEncoder().encode(idxContent || '');
+        return new Response(bytes, {
+          status: 206,
+          headers: { 'content-range': `bytes 0-${bytes.length - 1}/${bytes.length}`, 'content-length': String(bytes.length) },
+        });
+      }
+      return new Response(new Uint8Array(16).fill(0xa3), {
+        status: 206,
+        headers: { 'content-range': 'bytes 0-15/16', 'content-length': '16' },
+      });
+    },
+    betterncm: {
+      fs: {
+        mountFile: async (p) => (String(p).includes('.idx') ? 'http://127.0.0.1:9999/file.idx' : 'http://127.0.0.1:9999/file.uc'),
+      },
+    },
+  });
+  vm.runInContext(fs.readFileSync(path.join(root, 'windows/seek-range.js'), 'utf8'), ctx, { filename: 'windows/seek-range.js' });
+  vm.runInContext(fs.readFileSync(path.join(root, 'mac/native-cache.js'), 'utf8'), ctx, { filename: 'mac/native-cache.js' });
+
+  const cache = new ctx.GaplessNativeCache({
+    storage: () => ({
+      getTrackFromCacheFast: async () => ({
+        cached: 100,
+        songId: '123',
+        bitrate: 999,
+        md5: hash,
+        et: '1',
+        playInfoStr: JSON.stringify({ resourceType: 'track', level: 'lossless', md5: hash, size: 16 }),
+      }),
+    }),
+    crypto: () => ({ algo: { MD5: { create: () => ({ update() {}, finalize: () => ({ toString: () => hash }) }) } }, lib: { WordArray: { create: () => ({}) } } }),
+    settings: () => ({}),
+    trace: () => {},
+  });
+
+  const ref = { id: '123', level: 'lossless' };
+  const source = { songId: '123', level: 'lossless', md5: hash, size: 16, audioFormat: 'flac' };
+
+  // 1) clear() during in-flight getProperties must cancel hasComplete without setting preferredRoot.
+  const pending = cache.hasComplete(ref, source, new AbortController().signal);
+  while (!resolveStat) await new Promise((r) => setImmediate(r));
+  cache.clear();
+  resolveStat();
+  await assert.rejects(() => pending, /cancelled/);
+  assert.equal(cache.preferredRoot, null);
+
+  // 2) Full-size .uc! accompanied by an .idx! with an uncommitted hole must NOT report complete.
+  idxContent = JSON.stringify({ size: 16, zone: ['0 7', '12 15'] });
+  assert.equal(await cache.hasComplete(ref, source, new AbortController().signal), false);
+  assert.equal(await cache.read(ref, source, new AbortController().signal, false), null);
+
+  // 3) Complete .idx! passes hasComplete and same-size replacement (lastModified change) rejects across ranges.
+  idxContent = JSON.stringify({ size: 16, zone: ['0 15'] });
+  assert.equal(await cache.hasComplete(ref, source, new AbortController().signal), true);
+  const opened = await cache.read(ref, source, new AbortController().signal, false);
+  assert.ok(opened && opened.seekRange);
+  lastMod = 2000;
+  await assert.rejects(() => opened.seekRange(0, 16, new AbortController().signal), /native-only-cache-changed/);
 });

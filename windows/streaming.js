@@ -13,6 +13,7 @@
     constructor(options) {
       super(options); this.boundedIndexed = !!options.boundedIndexed; this.streaming = true; this.overlapStreaming = true;
       this.indexedReadAheadSeconds = options.indexedReadAheadSeconds;
+      this.getPosition = options.getPosition || null;
       this.yieldIndexedWork = this.indexedReadAheadSeconds ? yieldWork : null;
       this.songCache = new globalThis.GaplessSongCache(() => this.limit - this.held() - this.reserved);
     }
@@ -81,10 +82,12 @@
           if (controller.signal.aborted || error.message === 'cancelled') return;
           const reason = /^[a-z0-9-]+$/.test(error.message) ? error.message : 'indexed-read-failed';
           const isTimeout = reason === 'native-only-cache-range-timeout' || reason === 'native-only-cache-read-timeout';
-          const runway = globalThis.GaplessSeekRange.until(entry, Math.floor(target * rate)) - Math.floor(target * rate);
+          const livePos = this.getPosition?.(entry);
+          const effectivePos = Number.isFinite(livePos) ? Math.max(target, livePos) : target;
+          const runway = globalThis.GaplessSeekRange.until(entry, Math.floor(effectivePos * rate)) - Math.floor(effectivePos * rate);
           if (isTimeout && (state.timeoutRetries || 0) < 1 && runway >= 2 * rate) {
             state.timeoutRetries = (state.timeoutRetries || 0) + 1;
-            this.trace('indexed-read-retry', { id: entry.id, target, reason, runwaySeconds: runway / rate });
+            this.trace('indexed-read-retry', { id: entry.id, target: effectivePos, reason, runwaySeconds: runway / rate });
             return;
           }
           state.error = reason;
@@ -413,7 +416,7 @@
       }
       if (!globalThis['flac-decoder']?.FLACDecoder) return super.decodeInput(job, source, input);
       clearTimeout(job.acquisitionTimer);
-      let reader, decoder, entry, total = 0, published = false;
+      let reader, decoder, entry, total = 0, published = false, onReadAbort = null;
       const started = performance.now();
       try {
         if (!input.response.ok) throw new Error('stream-read');
@@ -421,6 +424,11 @@
           await input.response.body?.cancel(); throw new Error('range-header-unavailable');
         }
         reader = input.response.body.getReader();
+        onReadAbort = () => {
+          try { Promise.resolve(reader?.cancel()).catch(() => {}); } catch {}
+        };
+        job.controller.signal.addEventListener('abort', onReadAbort, { once: true });
+        if (job.controller.signal.aborted) onReadAbort();
         let prefix = new Uint8Array(0), spec, workAt = performance.now();
         const append = result => {
           this.check(job);
@@ -445,10 +453,22 @@
         while (true) {
           this.check(job);
           let stalled;
+          let onStepAbort;
           let chunk;
-          try { chunk = await Promise.race([reader.read(), new Promise((_, reject) => {
-            stalled = setTimeout(() => reject(new Error('stream-read-stalled')), 10000);
-          })]); } finally { clearTimeout(stalled); }
+          try {
+            chunk = await Promise.race([
+              reader.read(),
+              new Promise((_, reject) => {
+                stalled = setTimeout(() => reject(new Error('stream-read-stalled')), 10000);
+                onStepAbort = () => reject(new Error(job.controller.signal.reason || 'cancelled'));
+                if (job.controller.signal.aborted) onStepAbort();
+                else job.controller.signal.addEventListener('abort', onStepAbort, { once: true });
+              }),
+            ]);
+          } finally {
+            clearTimeout(stalled);
+            if (onStepAbort) job.controller.signal.removeEventListener('abort', onStepAbort);
+          }
           if (chunk.done) break;
           for (let at = 0; at < chunk.value.length; at += 32768) {
             this.check(job);
@@ -456,13 +476,63 @@
             const bytes = input.transform ? await input.transform(part) : part;
             total += bytes.length;
             if (total > this.fileLimit) throw new Error('native-only-file-size');
-            if (!spec) {
+            if (!entry) {
               const next = new Uint8Array(prefix.length + bytes.length); next.set(prefix); next.set(bytes, prefix.length); prefix = next;
               if (prefix.length < 42) continue;
-              spec = header(prefix);
-              if (!spec || spec.codec !== 'flac' || ![8, 16, 24].includes(spec.bits)) throw new Error('decode-stream-header');
-              const seekPoints = globalThis.GaplessSeekRange.index(prefix, spec,
-                Number(source.localKey ? input.response.headers.get('content-length') : source.size));
+              if (!spec) {
+                spec = header(prefix);
+                if (!spec || spec.codec !== 'flac' || ![8, 16, 24].includes(spec.bits)) throw new Error('decode-stream-header');
+              }
+              const fileSize = Number(source.localKey ? input.response.headers.get('content-length') : source.size);
+              let metaPrefix = prefix;
+              let seekPoints = globalThis.GaplessSeekRange.index(metaPrefix, spec, fileSize);
+              // On a full sequential stream, keep reading metadata from the already-open body instead of
+              // issuing extra serial Range requests. Only use seekRange continuation on partial (32 KiB) inputs.
+              if (seekPoints === null && !input.partial && prefix.length < 1024 * 1024) continue;
+              const metaRead = input.partial
+                ? (input.seekRange || (input.kind === 'network' && Number.isSafeInteger(fileSize) && fileSize > 0
+                  ? (a, b, signal) => globalThis.GaplessSeekRange.read(source.url, a, b, fileSize, signal) : null))
+                : null;
+              if (seekPoints === null && metaRead && Number.isSafeInteger(fileSize) && fileSize > metaPrefix.length) {
+                const metaLimit = Math.min(fileSize, 1024 * 1024);
+                const metaController = new AbortController();
+                const onMetaAbort = () => metaController.abort(job.controller.signal.reason || 'cancelled');
+                job.controller.signal.addEventListener('abort', onMetaAbort, { once: true });
+                if (job.controller.signal.aborted) onMetaAbort();
+                const metaBudgetMs = Math.max(500, 15000 - (performance.now() - started));
+                const metaTimer = setTimeout(() => metaController.abort('metadata-extend-timeout'), metaBudgetMs);
+                const metaAborted = new Promise((_, reject) => {
+                  const fail = () => reject(new Error(metaController.signal.reason || 'metadata-extend-timeout'));
+                  if (metaController.signal.aborted) fail();
+                  else metaController.signal.addEventListener('abort', fail, { once: true });
+                });
+                void metaAborted.catch(() => {});
+                try {
+                  while (seekPoints === null && metaPrefix.length < metaLimit) {
+                    this.check(job);
+                    if (metaController.signal.aborted) throw new Error(metaController.signal.reason || 'metadata-extend-timeout');
+                    const nextEnd = Math.min(metaLimit, metaPrefix.length + 65536);
+                    const extra = await Promise.race([
+                      metaRead(metaPrefix.length, nextEnd, metaController.signal),
+                      metaAborted,
+                    ]);
+                    this.check(job);
+                    if (!extra || !extra.length) break;
+                    const merged = new Uint8Array(metaPrefix.length + extra.length);
+                    merged.set(metaPrefix, 0);
+                    merged.set(extra, metaPrefix.length);
+                    metaPrefix = merged;
+                    seekPoints = globalThis.GaplessSeekRange.index(metaPrefix, spec, fileSize);
+                  }
+                } catch (metaError) {
+                  this.check(job);
+                  this.trace('indexed-metadata-extend-failed', { id: job.ref.id, reason: metaError?.message || String(metaError) });
+                  seekPoints = false;
+                } finally {
+                  clearTimeout(metaTimer);
+                  job.controller.signal.removeEventListener('abort', onMetaAbort);
+                }
+              }
               const bounded = (this.boundedIndexed || input.kind === 'native-source' || (input.kind === 'local-file' && source.localKey))
                 && seekPoints && (input.seekRange || input.kind === 'network');
               // Indexed native and versioned local inputs share bounded PCM.
@@ -515,7 +585,7 @@
                 entry.stream.integrityVerified = true;
                 this.trace('indexed-integrity-verified', { id: entry.id });
               };
-              this.songCache.put(cacheKey, 0, prefix);
+              this.songCache.put(cacheKey, 0, seekPoints ? metaPrefix : prefix);
               if (rawRead) entry.stream.readRange = (start, end, signal) => this.songCache.read(cacheKey, start, end, rawRead, signal);
               if (entry.stream.seekPoints && rawRead) {
                 try {
@@ -569,6 +639,7 @@
         if (published) throw new Error('decode-stream-failed');
         throw error;
       } finally {
+        if (onReadAbort) job.controller.signal.removeEventListener('abort', onReadAbort);
         decoder?.free(); input.dispose?.();
         try { await reader?.cancel(); } catch {}
         this.reserved -= job.reserve; job.reserve = 0;

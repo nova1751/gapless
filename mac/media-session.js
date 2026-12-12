@@ -72,7 +72,7 @@
       this.audio = new Audio(this.url); this.audio.loop = true; this.active = true; this.generation++;
       this.key = ''; this.playing = null; this.revision = -1; this.positionAt = -Infinity;
       this.publishedPosition = null; this.publishedDuration = null; this.publishedPlaying = null;
-      this.instanceKey = null; this.lastCanSeek = true;
+      this.instanceKey = null; this.metadataInstanceKey = null; this.lastCanSeek = true;
       this.coalescer?.cancel();
       for (const action of this.actions) this.media.setActionHandler(action, detail => {
         this.trace('system-media-action', {
@@ -181,7 +181,8 @@
         const canSeek = s.canSeek !== false;
         const canSeekDropped = this.lastCanSeek !== false && !canSeek;
         this.lastCanSeek = canSeek;
-        if (this.instanceKey && this.instanceKey !== instanceKey) this.coalescer?.cancel();
+        const instanceChanged = Boolean(this.instanceKey && this.instanceKey !== instanceKey);
+        if (instanceChanged) this.coalescer?.cancel();
         if (!canSeek) {
           this.coalescer?.cancel();
           this.coalescer?.clearGrace();
@@ -196,6 +197,11 @@
             this.media.metadata = new MediaMetadata({ title: m.songName || '', artist: m.artistName || '',
               album: m.albumName || '', artwork: m.url ? [{ src: m.url }] : [] });
           }
+          this.metadataInstanceKey = instanceKey;
+        } else if (this.key && this.metadataInstanceKey !== instanceKey) {
+          this.key = ''; this.positionAt = -Infinity;
+          this.metadataInstanceKey = instanceKey;
+          this.media.metadata = null;
         }
         // Only hold playbackState steady during an active seek when the player
         // still intends to play (never mask an explicit user pause or fallback).
@@ -247,10 +253,14 @@
           Number.isFinite(optimisticPosition) &&
           Number.isFinite(this.publishedPosition) &&
           Math.abs(optimisticPosition - this.publishedPosition) >= 0.02;
+        const midTrackFrozen =
+          Number.isFinite(optimisticPosition) &&
+          Number.isFinite(s.duration) &&
+          optimisticPosition < s.duration - 0.05;
         const drifted =
           effectivePlaying &&
           clockRunning &&
-          positionChanged &&
+          (positionChanged || midTrackFrozen) &&
           anchorPosition === null &&
           expectedPosition !== null &&
           Math.abs(optimisticPosition - expectedPosition) >= 0.5;
@@ -280,7 +290,7 @@
     retry() { if (this.failed) { this.failed = false; this.sync(); } }
     release() {
       if (!this.active && !this.audio && !this.url) return;
-      this.active = false; this.generation++; this.instanceKey = null;
+      this.active = false; this.generation++; this.instanceKey = null; this.metadataInstanceKey = null;
       this.positionAt = -Infinity; this.publishedPosition = null; this.publishedDuration = null; this.publishedPlaying = null;
       this.coalescer?.cancel(); this.pendingSeek = null; this.lastSeek = null; this.ready = null;
       if (this.audio) {

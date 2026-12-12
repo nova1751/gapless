@@ -217,6 +217,47 @@
       if (total !== size || digest.finalize().toString(crypto.enc.Hex).toLowerCase() !== hash)
         throw new Error('native-only-cache-integrity');
     }
+    async hasComplete(ref, source, signal) {
+      const generation = this.generation;
+      const hash = String(source?.md5 || '').toLowerCase(), bitrate = BITRATE[source?.level];
+      const storage = this.storage();
+      if (!/^\d+$/.test(String(ref?.id || '')) || !/^[a-f0-9]{32}$/.test(hash) || !bitrate
+        || !storage?.getTrackFromCacheFast) return false;
+      const record = await this.wait(storage.getTrackFromCacheFast({ trackId: String(ref.id), md5: hash, bitrate }), signal);
+      if (signal?.aborted || generation !== this.generation) throw new Error('cancelled');
+      if (Number(record?.cached) !== 100 || String(record.songId) !== String(ref.id) || Number(record.bitrate) !== bitrate
+        || String(record.md5).toLowerCase() !== hash || String(record.et) !== '1') return false;
+      const metadata = JSON.parse(record.playInfoStr || '{}');
+      const size = Number(source.size ?? source.fileSize);
+      if (metadata.resourceType !== 'track' || metadata.freeTrialInfo || metadata.level !== source.level
+        || String(metadata.md5).toLowerCase() !== hash || Number(metadata.size) !== size || !(size > 0)) return false;
+      await this.ensureHome(signal);
+      if (signal?.aborted || generation !== this.generation) throw new Error('cancelled');
+      for (const root of this.roots()) {
+        if (signal?.aborted || generation !== this.generation) throw new Error('cancelled');
+        const prefix = `${root}/${ref.id}-_-_${bitrate}-_-_${hash}`;
+        const candidate = prefix + '.uc!';
+        const properties = await this.nativeFs('getProperties', [candidate], signal);
+        if (signal?.aborted || generation !== this.generation) throw new Error('cancelled');
+        if (properties?.type !== 'file' || Number(properties.size) !== size) continue;
+        // On Mac 3.1.12 a sparse full-length .uc! can coexist with an .idx! that still has holes.
+        // Whenever an index file exists, only committed complete coverage proves zero holes.
+        let hasIndex = false;
+        for (const suffix of ['!', '']) {
+          const idxProp = await this.nativeFs('getProperties', [prefix + '.idx' + suffix], signal);
+          if (signal?.aborted || generation !== this.generation) throw new Error('cancelled');
+          if (idxProp?.type === 'file') { hasIndex = true; break; }
+        }
+        if (hasIndex) {
+          const coverage = await this.snapshotSource({ ...source, songId: ref.id, size }, signal);
+          if (signal?.aborted || generation !== this.generation) throw new Error('cancelled');
+          if (!coverage?.complete || coverage.path !== candidate) continue;
+        }
+        this.preferredRoot = root;
+        return true;
+      }
+      return false;
+    }
     async read(ref, source, signal, full = false) {
       const generation = this.generation;
       const hash = String(source.md5 || '').toLowerCase(), bitrate = BITRATE[source.level];
@@ -232,14 +273,27 @@
       const size = Number(source.size);
       if (metadata.resourceType !== 'track' || metadata.freeTrialInfo || metadata.level !== source.level
         || String(metadata.md5).toLowerCase() !== hash || Number(metadata.size) !== size || !(size > 0)) return null;
-      const name = `${ref.id}-_-_${bitrate}-_-_${hash}.uc!`;
       await this.ensureHome(signal);
       if (signal.aborted || generation !== this.generation) throw new Error('cancelled');
-      let path;
+      let path, initialStat;
       for (const root of this.roots()) {
-        if (signal.aborted) throw new Error('cancelled');
-        const candidate = root + '/' + name, properties = await this.nativeFs('getProperties', [candidate], signal);
-        if (properties?.type === 'file' && Number(properties.size) === size) { this.preferredRoot = root; path = candidate; break; }
+        if (signal.aborted || generation !== this.generation) throw new Error('cancelled');
+        const prefix = `${root}/${ref.id}-_-_${bitrate}-_-_${hash}`;
+        const candidate = prefix + '.uc!', properties = await this.nativeFs('getProperties', [candidate], signal);
+        if (signal.aborted || generation !== this.generation) throw new Error('cancelled');
+        if (properties?.type !== 'file' || Number(properties.size) !== size) continue;
+        let hasIndex = false;
+        for (const suffix of ['!', '']) {
+          const idxProp = await this.nativeFs('getProperties', [prefix + '.idx' + suffix], signal);
+          if (signal.aborted || generation !== this.generation) throw new Error('cancelled');
+          if (idxProp?.type === 'file') { hasIndex = true; break; }
+        }
+        if (hasIndex) {
+          const coverage = await this.snapshotSource({ ...source, songId: ref.id, size }, signal);
+          if (signal.aborted || generation !== this.generation) throw new Error('cancelled');
+          if (!coverage?.complete || coverage.path !== candidate) continue;
+        }
+        this.preferredRoot = root; path = candidate; initialStat = properties; break;
       }
       if (!path) return null;
       if (!this.mounts.has(path)) this.setMount(path, await this.wait(betterncm.fs.mountFile(path), signal));
@@ -248,9 +302,32 @@
       if (generation !== this.generation) throw new Error('cancelled');
       if (!full && source.audioFormat === 'flac' && globalThis.GaplessSeekRange) {
         const readRange = async (start, end, rangeSignal) => {
-          if (generation !== this.generation) throw new Error('cancelled');
-          const bytes = await globalThis.GaplessSeekRange.read(url, start, end, size, rangeSignal, true);
-          if (generation !== this.generation) throw new Error('cancelled');
+          if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
+          const before = await this.nativeFs('getProperties', [path], rangeSignal);
+          if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
+          if (!before || before.type !== 'file' || Number(before.size) !== size
+            || before.lastModified !== initialStat.lastModified) {
+            this.mounts.delete(path);
+            throw new Error('native-only-cache-changed');
+          }
+          let bytes;
+          try {
+            bytes = await globalThis.GaplessSeekRange.read(url, start, end, size, rangeSignal, true);
+          } catch (error) {
+            if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
+            if (error instanceof TypeError) {
+              this.mounts.delete(path);
+              throw new Error('native-only-cache-read-unavailable');
+            }
+            throw error;
+          }
+          const after = await this.nativeFs('getProperties', [path], rangeSignal);
+          if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
+          if (!after || after.type !== 'file' || Number(after.size) !== size
+            || after.lastModified !== initialStat.lastModified) {
+            this.mounts.delete(path);
+            throw new Error('native-only-cache-changed');
+          }
           return bytes;
         };
         const end = Math.min(size, 32768), head = await readRange(0, end, signal);

@@ -136,7 +136,13 @@
         let timedOut = false;
         const readDeadline = performance.now() + 8000;
         const timeout = setTimeout(() => { timedOut = true; abort(); }, 8000), inputSignal = controller.signal;
-        let refreshedReads = 0, seekBatches = 0, lastGapStart = null;
+        let refreshedReads = 0, seekBatches = 0, lastGapStart = null, lastBatchOverheadMs = 0, lastCoveredBytes = 0;
+        const coveredInRange = cov => {
+          if (!cov) return 0;
+          const miss = globalThis.GaplessCacheCoverage.missing(cov, start, end)
+            .reduce((sum, [a, b]) => sum + Math.max(0, b - a), 0);
+          return Math.max(0, (end - start) - miss);
+        };
         try {
           for (;;) {
             if (inputSignal.aborted || !this.valid(source)) throw new Error('cancelled');
@@ -156,17 +162,24 @@
                 const gapStart = gaps[0][0];
                 const stalledOnGap = lastGapStart === gapStart;
                 lastGapStart = gapStart;
+                const coveredBefore = coveredInRange(coverage);
+                const madeProgress = seekBatches > 0 && coveredBefore > lastCoveredBytes;
+                lastCoveredBytes = coveredBefore;
                 const position = points
                   ? (stalledOnGap
                     ? globalThis.GaplessCacheCoverage.seekIntoGap(gapStart, points, rate)
                     : globalThis.GaplessCacheCoverage.seekBefore(gapStart, points, rate))
                   : 0;
                 const priority = this.priority(source);
-                const budgets = priority >= 100 ? [1200, 1800, 2500] : [1800, 2400, 2800];
+                const budgets = priority >= 100
+                  ? (madeProgress ? [900, 1400, 2200] : [900, 1800, 2600])
+                  : [1200, 1800, 2500];
                 const planned = budgets[Math.min(budgets.length - 1, seekBatches++)];
-                const remaining = Math.floor(readDeadline - performance.now() - 400);
+                const overheadReserve = Math.max(400, Math.min(1500, Math.round(lastBatchOverheadMs)));
+                const remaining = Math.floor(readDeadline - performance.now() - overheadReserve);
                 if (remaining < 250) throw new Error('native-only-cache-read-timeout');
                 const budgetMs = Math.min(planned, remaining);
+                const batchStarted = performance.now();
                 try {
                   coverage = await this.queue.request({ source, position, signal: inputSignal,
                     priority, budgetMs, wantRange: [start, end] });
@@ -176,6 +189,8 @@
                   }
                   throw error;
                 }
+                const batchElapsed = performance.now() - batchStarted;
+                lastBatchOverheadMs = Math.max(0, batchElapsed - budgetMs);
                 gaps = coverage ? globalThis.GaplessCacheCoverage.missing(coverage, start, end) : [[start, end]];
                 if (gaps.length) continue;
               } else this.stats.hits++;

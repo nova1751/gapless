@@ -17,12 +17,12 @@ plugin.onLoad(() => {
   if (!bridge?.hooked || !Resources || !globalThis.GaplessPlaybackClock || window.gaplessMac) return;
   const QUALITY = { 128: 'standard', 192: 'higher', 320: 'exhigh', 999: 'lossless', 1999: 'hires' };
   const ALIGN_TOLERANCE = 0.025;
-  const log = [], seekReplies = [], recoveryKey = 'gapless-mac-reload-v2', gateRecoveryKey = 'gapless-mac-native-output-v1';
+  const log = [], seekReplies = [], managedNativeSeekTokens = new Set(), recoveryKey = 'gapless-mac-reload-v2', gateRecoveryKey = 'gapless-mac-native-output-v1';
   const S = { enabled: true, compatible: false, current: null, scheduled: null, claim: false,
     store: null, phase: 'native', epoch: 0, revision: 0, seekRevision: 0, serial: 0, queueVersion: 0,
     account: '', signature: '', selection: '', token: '', nativePosition: 0, nativeAt: performance.now(), nativePlaying: false,
     gestureAt: -Infinity, recovering: null, unsubscribe: null, starting: false, recoveryConsumed: false,
-    nativeGate: null, volumeLatencyMs: 2, savingConfig: false, lastFallback: null };
+    nativeGate: null, nativeVolumeDirty: false, volumeLatencyMs: 2, savingConfig: false, lastFallback: null };
   const trace = (event, detail = {}) => {
     log.push({ at: Math.round(performance.now()), event, ...detail }); if (log.length > 180) log.shift();
   };
@@ -243,15 +243,22 @@ plugin.onLoad(() => {
       : (S.current?.loading || S.current?.streamPreparation?.purpose === 'seek') ? 100 : 60 });
   const resources = new globalThis.GaplessStreamingResources({ trace, boundedIndexed: true,
     indexedReadAheadSeconds: 16,
+    getPosition: entry => (S.current?.owns && S.current.entry === entry ? clock.position(S.current) : null),
     openLocalInput: (source, signal) => localSource.open(source, signal),
     readCache: nativeCache && (async (r, source, signal, full) => {
-      if (!full && nativeSource && S.current?.owns && S.phase !== 'restoring' && allowed(S.current.info)
-        && source.audioFormat === 'flac' && /^[a-f0-9]{32}$/i.test(source.md5 || ''))
-        return nativeSource.open(r, source, signal);
-      const cache = await nativeCache.read(r, source, signal, full);
-      if (full && S.current?.owns && source.audioFormat === 'flac' && !cache)
+      const canNativeIndex = !full && nativeSource && S.current?.owns && S.phase !== 'restoring'
+        && allowed(S.current.info) && source.audioFormat === 'flac' && /^[a-f0-9]{32}$/i.test(source.md5 || '');
+      try {
+        const complete = await nativeCache.read(r, source, signal, full);
+        if (complete) return complete;
+      } catch (error) {
+        if (signal?.aborted || error?.message === 'cancelled' || !canNativeIndex) throw error;
+        trace('native-cache-complete-fallback', { id: r.id, reason: error?.message || String(error) });
+      }
+      if (canNativeIndex) return nativeSource.open(r, source, signal);
+      if (full && S.current?.owns && source.audioFormat === 'flac')
         throw new Error('native-only-cache-index-unavailable');
-      return cache;
+      return null;
     }), resolve: async (r, signal) => {
     if (!Object.values(QUALITY).includes(r.level)) throw new Error('native-only-quality');
     if (!r.row || rowId(r.row) !== r.id) throw new Error('native-only-source-selection');
@@ -277,7 +284,24 @@ plugin.onLoad(() => {
         trace('candidate-output-cancelled', { reason: value });
         return;
       }
-      if (S.current?.owns && S.current.entry && !S.current.loading && value !== 'running') void restoreNative(`context-${value}`);
+      const c = S.current;
+      if (
+        value === 'stream-failed' &&
+        c?.owns &&
+        c === failedTrack &&
+        !c.loading &&
+        !c.entry?.stream?.error &&
+        c.pendingOwnedSeek?.seekRevision === S.seekRevision &&
+        c.streamPreparation?.purpose === 'seek'
+      ) {
+        // The old pre-seek playback buffer drained while an uncached seek is preparing
+        // its target range. Silence the drained node without aborting the active seek.
+        c.seekDrainedPlaying = true;
+        clock.stop(c);
+        trace('seek-old-buffer-drained', { id: c.id, target: c.pendingOwnedSeek.target });
+        return;
+      }
+      if (c?.owns && c.entry && !c.loading && value !== 'running') void restoreNative(`context-${value}`);
     },
     onEnded: c => { if (S.current === c && c.owns) boundary(c); } });
   const fillSnapshot = () => ({ owner: S.current, entry: S.current?.entry, account: S.account,
@@ -401,14 +425,18 @@ plugin.onLoad(() => {
   const media = globalThis.GaplessMacMediaSession && new globalThis.GaplessMacMediaSession({ trace,
     seek: (id, value, expectedInstance, requestId) => {
       reconcile(); const c = S.current;
-      if (!c?.owns || c.id !== id) return false;
+      if (!c || c.id !== id) return false;
       if (expectedInstance && instanceKeyOf(c) !== expectedInstance) return false;
-      return seekOwned(c, value, `${id}|seek|system-${S.seekRevision + 1}`, requestId).then(() => {
-        if (S.current === c && c.owns) {
-          progress(c, true);
-          if (!c.playing && !c.resumingPlay && !(c.loading && c.loadIntent) && !c.awaitingLoadPlay) emitState(c, 2);
-        }
-      });
+      if (c.owns) {
+        return seekOwned(c, value, `${id}|seek|system-${S.seekRevision + 1}`, requestId).then(() => {
+          if (S.current === c && c.owns) {
+            progress(c, true);
+            if (!c.playing && !c.resumingPlay && !(c.loading && c.loadIntent) && !c.awaitingLoadPlay) emitState(c, 2);
+          }
+        });
+      }
+      if (S.phase === 'native') return seekNativeSystem(c, value);
+      return false;
     },
     cancelSeek: (id, expectedInstance, requestId) => {
       const c = S.current;
@@ -430,10 +458,15 @@ plugin.onLoad(() => {
     },
     onSeekStart: expectedInstance => {
       const c = S.current;
-      if (!c?.owns || (expectedInstance && instanceKeyOf(c) !== expectedInstance)) return;
-      cancelScheduled();
-      if (effectiveOwnedPlaying(c)) {
-        c.carriedSeekPlay = { pauseRevision: c.pauseRevision || 0 };
+      if (!c || (expectedInstance && instanceKeyOf(c) !== expectedInstance)) return;
+      if (c.owns) {
+        cancelScheduled();
+        if (effectiveOwnedPlaying(c)) {
+          c.carriedSeekPlay = { pauseRevision: c.pauseRevision || 0 };
+        }
+      } else if (S.phase === 'native') {
+        c.seekStableAt = Math.max(c.seekStableAt || 0, performance.now() + 600);
+        if (S.starting) S.seekRevision++;
       }
     },
     onSeekIdle: () => {
@@ -480,18 +513,23 @@ plugin.onLoad(() => {
       if (row) c.mediaMetadata = webpackRequire()(22).e(row);
     }
     const latestPendingSeek = c.pendingOwnedSeek?.seekRevision === S.seekRevision ? c.pendingOwnedSeek : null;
+    const nativeSeeking = !c.owns && S.phase === 'native'
+      && Boolean(c.nativeSeekTokens?.size && c.latestNativeSeek?.seekRevision === S.seekRevision);
     return { owns: true,
       controlsReady: S.phase !== 'pausing' && S.phase !== 'restoring',
       transportReady: S.phase !== 'pausing',
-      canSeek: Boolean(c.owns && S.phase !== 'pausing' && S.phase !== 'restoring'),
+      canSeek: Boolean(
+        (c.owns && S.phase !== 'pausing' && S.phase !== 'restoring') ||
+        (!c.owns && S.phase === 'native' && Number.isFinite(c.duration) && c.duration > 0),
+      ),
       instanceKey: instanceKeyOf(c),
       canAcquire: S.enabled && ((c.owns && S.phase !== 'restoring') || preparing),
-      seekPending: !!(latestPendingSeek || c.streamPreparation?.purpose === 'seek'),
-      seekPlaying: Boolean(latestPendingSeek?.playing),
-      seekTarget: latestPendingSeek ? latestPendingSeek.target : null,
+      seekPending: !!(latestPendingSeek || c.streamPreparation?.purpose === 'seek' || nativeSeeking),
+      seekPlaying: c.owns ? Boolean(latestPendingSeek?.playing) : Boolean(nativeSeeking && S.nativePlaying),
+      seekTarget: latestPendingSeek ? latestPendingSeek.target : (nativeSeeking ? c.latestNativeSeek.target : null),
       anchorPosition: S.phase === 'restoring' && Number.isFinite(c.recoveryPosition)
         ? c.recoveryPosition
-        : (latestPendingSeek ? latestPendingSeek.target : null),
+        : (latestPendingSeek ? latestPendingSeek.target : (nativeSeeking ? c.latestNativeSeek.target : null)),
       id: c.id, playing: S.phase === 'restoring' ? !!c.recoveryPlaying : S.phase === 'pausing' ? !!c.takeoverPlaying
         : c.owns ? effectiveOwnedPlaying(c) : S.nativePlaying,
       clockRunning: c.owns
@@ -674,7 +712,7 @@ plugin.onLoad(() => {
     if (S.account && account !== S.account) { nativeFill.clear(); S.epoch++; resources.resetFailures(); void restoreNative('account-changed'); }
     S.account = account;
     const c = S.current;
-    if (c && !c.owns && !c.entry && !c.preparing && !c.blocked && allowed(c.info)) {
+    if (c && !c.owns && !c.entry && !c.preparing && !c.blocked && !c.uncachedNative && allowed(c.info)) {
       c.account = account; void prepareCurrent(c);
     }
     const selection = JSON.stringify(s.setting?.quantity || null);
@@ -832,7 +870,7 @@ plugin.onLoad(() => {
     if (c.webLoadRunning) return;
     c.webLoadRunning = true;
     if (msg.command === 'audioplayer.load' && msg.seq) c.pendingSdkLoad = msg;
-    const epoch = S.epoch, loadAt = performance.now(), timings = {};
+    const epoch = S.epoch, handoffSeekRev = S.seekRevision, loadAt = performance.now(), timings = {};
     let bufferingSent = false, loadWorkCancelled = false;
     c.loadAt = c.pauseAfterClaimRevision != null || msg.resumeExisting && !c.playing ? null : loadAt;
     try {
@@ -845,7 +883,82 @@ plugin.onLoad(() => {
       // it. Reacquire through the resource owner so budget/pins stay accounted.
       const normalized = await normalizeSource(c.info, c.row);
       if (!validRecovery(c, epoch)) throw new Error('cancelled');
-      const memoryHit = !!resources.lookup(ref(c), normalized);
+      const isLocal = !!localSource.path(c.info);
+      const warmEntry = resources.lookup(ref(c), normalized);
+      const memoryHit = !!(warmEntry && (warmEntry.origin !== 'native-source' || warmEntry.stream?.done));
+      // For uncached online tracks (no complete local .uc! file yet), let NetEase's native
+      // C++ engine start playback and write its disk cache at full speed without blind
+      // load->seek->stop stalls; tick() upgrades seamlessly via takeover() once complete.
+      if (!memoryHit && !isLocal && nativeCache && !c.restoreSnapshot && !(c.offset > 0 && !msg.resumeExisting)) {
+        const checkController = new AbortController();
+        const checkTimer = setTimeout(() => checkController.abort(), 1500);
+        let diskComplete = false;
+        try {
+          diskComplete = await nativeCache.hasComplete(ref(c), normalized, checkController.signal);
+        } catch {
+          diskComplete = false;
+        } finally {
+          clearTimeout(checkTimer);
+        }
+        if (!validRecovery(c, epoch) || !allowed(c.info)) throw new Error('cancelled');
+        if (!diskComplete && !(c.offset > 0 && !msg.resumeExisting)) {
+          try { await nativeSource?.quiesce(); }
+          catch (err) { trace('native-source-quiesce-error', { reason: err.message }); }
+          if (!validRecovery(c, epoch)) { bridge.dispatch(msg.seq, [c.id, { code: -1 }]); return; }
+          await releaseNativeGate().catch(err => trace('native-volume-restore-error', { reason: err.message }));
+          if (!validRecovery(c, epoch)) { bridge.dispatch(msg.seq, [c.id, { code: -1 }]); return; }
+          await syncNativeVolume().catch(err => trace('native-volume-restore-error', { reason: err.message }));
+          if (!validRecovery(c, epoch)) { bridge.dispatch(msg.seq, [c.id, { code: -1 }]); return; }
+          await clock.close().catch(err => trace('clock-close-error', { reason: err.message }));
+          if (!validRecovery(c, epoch)) { bridge.dispatch(msg.seq, [c.id, { code: -1 }]); return; }
+          if (S.nativeVolumeDirty) {
+            const vol = clock.volume;
+            bridge.callNative('audioplayer.setVolume', ['', '', vol], () => {
+              if (clock.volume === vol) S.nativeVolumeDirty = false;
+              try { localStorage.removeItem(gateRecoveryKey); } catch { /* Optional crash recovery. */ }
+            });
+          }
+          const handoffSeekTarget = (S.seekRevision !== handoffSeekRev || (!msg.resumeExisting && c.offset > 0))
+            ? c.offset : null;
+          const explicitPauseDuringLoad = c.pauseAfterClaimRevision === S.revision;
+          const pausedResumeCheck = Boolean(msg.resumeExisting && (!c.loadIntent || explicitPauseDuringLoad));
+          c.owns = false; c.loading = false; c.loadingResume = false; c.awaitingLoadPlay = false;
+          c.transitioning = false; c.blocked = false; c.entry = null; S.phase = 'native';
+          c.uncachedNative = true; c.uncachedCheckAt = performance.now() + 2000;
+          if (msg.resumeExisting) {
+            if (c.pendingSdkLoad === msg) c.pendingSdkLoad = null;
+            let seekOk = true;
+            if (handoffSeekTarget !== null && Number.isFinite(handoffSeekTarget)) {
+              const expectedSeekRev = S.seekRevision + 1;
+              seekOk = await seekNativeSystem(c, handoffSeekTarget);
+              if (!validRecovery(c, epoch) || c.owns || S.phase !== 'native') {
+                bridge.dispatch(msg.seq, [c.id, { code: -1 }]); return;
+              }
+              if (S.seekRevision !== expectedSeekRev) seekOk = false;
+            }
+            const pausedAfterSeek = Boolean(pausedResumeCheck || !c.loadIntent || c.pauseAfterClaimRevision === S.revision);
+            if (!seekOk || pausedAfterSeek || S.nativePlaying) {
+              ack(msg);
+              if (!S.nativePlaying) emitState(c, 2, S.token);
+            } else {
+              bridge.nativePost({ method: msg.method || 'call', command: msg.command, params: msg.params, seq: msg.seq });
+            }
+          } else {
+            // Keep pendingSdkLoad armed until native audioplayer.onLoad arrives so any
+            // Pause before onLoad suppresses the SDK's automatic Load->Play, and a manual
+            // Play before onLoad is never swallowed prematurely.
+            c.awaitingForwardedNativeLoad = true;
+            if (handoffSeekTarget !== null && handoffSeekTarget > 0) {
+              c.pendingNativeHandoffSeek = { target: handoffSeekTarget, seekRevision: S.seekRevision, epoch };
+            }
+            bridge.nativePost({ method: msg.method || 'call', command: msg.command, params: msg.params, seq: msg.seq });
+          }
+          media?.sync(true);
+          trace('uncached-native-first', { id: c.id, level: c.requestedLevel, resumeExisting: !!msg.resumeExisting,
+            handoffSeekTarget });
+          return;
+        }
+      }
       if (!msg.resumeExisting && !memoryHit) {
         bridge.emit('audioplayer.onPlayProgress', [c.id, Number(c.offset || 0).toFixed(3), '0.0000', true]);
         bridge.emit('audioplayer.onBuffering', [c.id, 1]);
@@ -940,11 +1053,32 @@ plugin.onLoad(() => {
     else bridge.dispatch(msg.seq, [c.id, { code }]);
   }
   async function prepareCurrent(c) {
-    if (c.preparing || !S.enabled || c.blocked || !allowed(c.info)) return; c.preparing = true;
+    if (c.preparing || c.uncachedNative || !S.enabled || c.blocked || !allowed(c.info)) return; c.preparing = true;
     const epoch = S.epoch;
     try {
       const normalized = await normalizeSource(c.info, c.row);
       if (!validRecovery(c, epoch)) return;
+      const isLocal = !!localSource.path(c.info);
+      const warmEntry = resources.lookup(ref(c), normalized);
+      const memoryHit = !!(warmEntry && (warmEntry.origin !== 'native-source' || warmEntry.stream?.done));
+      if (!memoryHit && !isLocal && nativeCache) {
+        const checkController = new AbortController();
+        const checkTimer = setTimeout(() => checkController.abort(), 1500);
+        let diskComplete = false;
+        try {
+          diskComplete = await nativeCache.hasComplete(ref(c), normalized, checkController.signal);
+        } catch {
+          diskComplete = false;
+        } finally {
+          clearTimeout(checkTimer);
+        }
+        if (!validRecovery(c, epoch) || !allowed(c.info) || c.blocked || c.owns) return;
+        if (!diskComplete) {
+          c.uncachedNative = true;
+          c.uncachedCheckAt = performance.now() + 2000;
+          return;
+        }
+      }
       const entry = await obtain(ref(c), normalized);
       if (S.current !== c || S.epoch !== epoch || !allowed(c.info) || c.blocked) return;
       c.entry = entry; c.duration = entry.duration; c.level = entry.level;
@@ -1013,10 +1147,13 @@ plugin.onLoad(() => {
     const remaining = c.duration - nativePosition();
     if (c.blocked || c.owns || c.awaitingGesture
       || !S.nativePlaying || !allowed(c.info) || c.nativeSeekTokens?.size
+      || media?.hasPendingSeek?.(instanceKeyOf(c))
       || performance.now() < Math.max(c.seekStableAt || 0, c.bridgeNotBefore || 0)
       || S.starting || S.phase !== 'native' || remaining < 0.5) return;
-    const epoch = S.epoch, revision = S.revision, queueVersion = S.queueVersion;
+    const epoch = S.epoch, revision = S.revision, seekRevision = S.seekRevision, queueVersion = S.queueVersion;
     const valid = () => S.current === c && S.epoch === epoch && S.revision === revision
+      && S.seekRevision === seekRevision && !c.nativeSeekTokens?.size
+      && !media?.hasPendingSeek?.(instanceKeyOf(c))
       && S.queueVersion === queueVersion && allowed(c.info) && !c.blocked;
     S.starting = true; c.takeoverPlaying = true;
     let pauseIssued = false;
@@ -1135,10 +1272,12 @@ plugin.onLoad(() => {
       } finally {
         if (S.nativeGate === gate) S.nativeGate = null;
         if (confirmed) {
+          S.nativeVolumeDirty = false;
           try { localStorage.removeItem(gateRecoveryKey); } catch { /* Optional crash recovery. */ }
         } else {
           // An acknowledgement failure must not keep intercepting user volume.
           // Reissue the original gain and retain the crash journal until it succeeds.
+          S.nativeVolumeDirty = false;
           bridge.callNative('audioplayer.setVolume', ['', '', clock.volume], () => {
             try { localStorage.removeItem(gateRecoveryKey); } catch { /* Optional crash recovery. */ }
           });
@@ -1146,6 +1285,23 @@ plugin.onLoad(() => {
       }
     })();
     return gate.releasing;
+  }
+  async function syncNativeVolume() {
+    if (!S.nativeVolumeDirty || S.nativeGate) return;
+    let confirmed = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const volume = clock.volume;
+      await bridge.raw('audioplayer.setVolume', ['', '', volume], 1500);
+      if (volume === clock.volume) { confirmed = true; break; }
+    }
+    S.nativeVolumeDirty = false;
+    if (confirmed) {
+      try { localStorage.removeItem(gateRecoveryKey); } catch { /* Optional crash recovery. */ }
+    } else {
+      bridge.callNative('audioplayer.setVolume', ['', '', clock.volume], () => {
+        try { localStorage.removeItem(gateRecoveryKey); } catch { /* Optional crash recovery. */ }
+      });
+    }
   }
   async function acquireNativeGate(c, epoch, purpose = 'handoff') {
     if (S.nativeGate) throw new Error('native-output-gate-busy');
@@ -1168,10 +1324,15 @@ plugin.onLoad(() => {
     if (S.phase === 'restoring') return S.recovering;
     const latestOwned = c.pendingOwnedSeek?.seekRevision === S.seekRevision ? c.pendingOwnedSeek : null;
     const requested = seekTarget ?? latestOwned?.target;
+    const audiblePosition = () => {
+      try { return clock.outputPosition(c); }
+      catch { return clock.position(c); }
+    };
     const epoch = S.epoch, target = Number.isFinite(requested)
-      ? Math.max(0, Math.min(c.duration - 0.001, requested)) : clock.position(c);
+      ? Math.max(0, Math.min(c.duration - 0.001, requested)) : audiblePosition();
     let desired = playIntent ?? (c.playing || !!c.resumingPlay || !!latestOwned?.playing);
     c.carriedSeekPlay = null;
+    c.seekDrainedPlaying = false;
     c.recoveryRevision = S.revision;
     c.recoverySeekRevision = S.seekRevision;
     c.recoveryPosition = target; c.recoveryPlaying = desired; c.recoveryHeard = clock.heard(c);
@@ -1183,9 +1344,12 @@ plugin.onLoad(() => {
     S.phase = 'restoring'; stopCurrent(); visual.stop(); trace('restore-start', { id: c.id, reason, position: target });
     const run = async () => {
       try {
-        await nativeSource?.quiesce();
+        try { await nativeSource?.quiesce(); }
+        catch (error) { trace('native-source-quiesce-error', { reason: error.message }); }
         if (!validRecovery(c, epoch)) return;
         await releaseNativeGate();
+        if (!validRecovery(c, epoch)) return;
+        await syncNativeVolume().catch(err => trace('native-volume-restore-error', { reason: err.message }));
         if (!validRecovery(c, epoch)) return;
         // The SDK's play workflow installs an onLoad auto-play callback. A raw
         // load does not; its first Play may be real user intent.
@@ -1247,6 +1411,9 @@ plugin.onLoad(() => {
           await eventCall('audioplayer.seek', [c.id, token, c.recoveryPosition], 'audioplayer.onSeek', a => String(a[0]) === c.id && a[1] === token && Number(a[2]) === 0);
           if (!validRecovery(c, epoch)) return;
           if (S.revision !== revision) continue;
+          await syncNativeVolume().catch(err => trace('native-volume-restore-error', { reason: err.message }));
+          if (!validRecovery(c, epoch)) return;
+          if (S.revision !== revision) continue;
           desired = c.recoveryPlaying;
           token = `${c.id}|${desired ? 'resume' : 'pause'}|restore-${epoch}-${attempt}`;
           if (desired) await eventCall('audioplayer.play', [c.id, token], 'audioplayer.onPlayState', a => String(a[0]) === c.id && a[1] === token && Number(a[2]) === 1);
@@ -1255,6 +1422,13 @@ plugin.onLoad(() => {
           settled = S.revision === revision;
         }
         if (!settled) throw new Error('native-recovery-controls-busy');
+        if (S.nativeVolumeDirty) {
+          const vol = clock.volume;
+          bridge.callNative('audioplayer.setVolume', ['', '', vol], () => {
+            if (clock.volume === vol) S.nativeVolumeDirty = false;
+            try { localStorage.removeItem(gateRecoveryKey); } catch { /* Optional crash recovery. */ }
+          });
+        }
         stopCurrent(); c.owns = false; c.bridgeSide = null; c.nativeSegment = null; S.phase = 'native';
         S.nativePosition = c.recoveryPosition; S.nativeAt = performance.now(); S.nativePlaying = desired;
         c.suppressPausedNativeProgress = !desired;
@@ -1271,6 +1445,8 @@ plugin.onLoad(() => {
       } catch (error) {
         if (!validRecovery(c, epoch)) return;
         stopCurrent();
+        await releaseNativeGate().catch(err => trace('native-volume-restore-error', { reason: err.message }));
+        if (!validRecovery(c, epoch)) return;
         let fallbackPosition, fallbackRevision;
         // A timeout does not prove the old native instance is gone. Seek that
         // same ID before restoring transport, while recovery events are still
@@ -1288,6 +1464,13 @@ plugin.onLoad(() => {
           } catch { break; }
         }
         if (!validRecovery(c, epoch)) return;
+        if (S.nativeVolumeDirty) {
+          const vol = clock.volume;
+          bridge.callNative('audioplayer.setVolume', ['', '', vol], () => {
+            if (clock.volume === vol) S.nativeVolumeDirty = false;
+            try { localStorage.removeItem(gateRecoveryKey); } catch { /* Optional crash recovery. */ }
+          });
+        }
         c.owns = false; S.phase = 'native';
         if (Number.isFinite(fallbackPosition) && S.revision === fallbackRevision) {
           S.nativePosition = fallbackPosition; S.nativeAt = performance.now();
@@ -1323,15 +1506,28 @@ plugin.onLoad(() => {
         c.recoverySelecting = false;
         c.recoverySdkLoad = false;
         c.ignoreSelectionPlay = false;
+        if (S.nativeGate?.c === c && (!validRecovery(c, epoch) || !c.owns)) {
+          await releaseNativeGate().catch(err => trace('native-volume-restore-error', { reason: err.message }));
+        }
         if (validRecovery(c, epoch)) {
           resources.retain([ref(c)]);
-          if (!c.owns) await clock.close();
+          if (!c.owns) await clock.close().catch(err => trace('clock-close-error', { reason: err.message }));
           if (validRecovery(c, epoch)) settlePendingWebLoad(c, c.recoverySucceeded ? 0 : -1, true);
+          else settlePendingWebLoad(c, -1, false);
+        } else if (S.current === c && S.phase === 'restoring') {
+          // Account or epoch changed mid-recovery on the same track object: never stay stuck in restoring.
+          c.owns = false;
+          S.phase = 'native';
+          await clock.close().catch(err => trace('clock-close-error', { reason: err.message }));
+          settlePendingWebLoad(c, -1, false);
+        } else {
+          settlePendingWebLoad(c, -1, false);
         }
       }
     };
-    S.recovering = run(); await S.recovering;
-    if (validRecovery(c, epoch)) S.recovering = null;
+    const recoveringPromise = S.recovering = run();
+    try { await recoveringPromise; }
+    finally { if (S.recovering === recoveringPromise) S.recovering = null; }
   }
   bridge.shouldSuppressNative = (command, args) => {
     if (nativeSource?.observe(command, args)) return true;
@@ -1351,6 +1547,7 @@ plugin.onLoad(() => {
     // Parked-backend events, including old track IDs, cannot replace owned
     // state/progress or complete an owned Seek. Raw waiters observe them first.
     if (c?.owns && /^audioplayer\.(onPlayState|onPlayProgress|onEnd|onSeek|onBuffering)$/.test(command)) return true;
+    if (command === 'audioplayer.onSeek' && managedNativeSeekTokens.has(args?.[1])) return true;
     if (String(args?.[0]) === c?.id && command === 'audioplayer.onSeek'
       && (c.nativeSeekBuffered?.has(args[1]) || c.nativeSeekHandled?.has(args[1]))) return true;
     if (String(args?.[0]) === c?.id && command === 'audioplayer.onPlayProgress'
@@ -1368,19 +1565,42 @@ plugin.onLoad(() => {
   bridge.onNativeEvent = (command, args) => {
     if (command === 'storage.onclearcache') { nativeSource?.finishClear(); nativeCache?.clear(); return; }
     if (nativeSource?.observe(command, args)) return;
-    if (command === 'audioplayer.onVolume' && !S.nativeGate && !S.current?.owns) clock.setVolume(Number(args[3]));
+    if (command === 'audioplayer.onVolume' && !S.nativeGate && !S.current?.owns) {
+      S.nativeVolumeDirty = false;
+      clock.setVolume(Number(args[3]));
+    }
     const c = S.current; if (!c || String(args[0]) !== c.id) return;
     // Arm only within the native Load callback turn. A user Play while the
     // backend is still loading must update recovery intent instead of being eaten.
     if (command === 'audioplayer.onLoad' && c.recoverySdkLoad && S.phase === 'restoring'
       && Number(args[1]?.code) === 0) c.ignoreSelectionPlay = true;
+    if (command === 'audioplayer.onLoad' && !c.owns && c.awaitingForwardedNativeLoad) {
+      c.awaitingForwardedNativeLoad = false;
+      c.pendingSdkLoad = null;
+      if (Number(args[1]?.code) === 0) {
+        c.nativeLoadPlayPending = true;
+        releaseLoadPlayGuard(c, S.epoch);
+        const handoff = c.pendingNativeHandoffSeek;
+        c.pendingNativeHandoffSeek = null;
+        if (handoff && handoff.epoch === S.epoch && handoff.seekRevision === S.seekRevision && handoff.target > 0) {
+          queueMicrotask(() => {
+            if (S.current === c && S.epoch === handoff.epoch && !c.owns && S.phase === 'native'
+              && S.seekRevision === handoff.seekRevision) {
+              void seekNativeSystem(c, handoff.target);
+            }
+          });
+        }
+      } else {
+        c.pendingNativeHandoffSeek = null;
+      }
+    }
     if (command === 'audioplayer.onPlayProgress') {
       c.nativeClock = { position: Number(args[1]), at: performance.now(), playing: !!c.nativeClock?.playing };
     } else if (command === 'audioplayer.onPlayState') {
       c.nativeClock = { position: Number.isFinite(nativeClockPosition(c)) ? nativeClockPosition(c) : nativePosition(),
         at: performance.now(), playing: Number(args[2]) === 1 };
     } else if (command === 'audioplayer.onSeek' && Number(args[2]) === 0) {
-      if (!c.latestNativeSeek || c.latestNativeSeek.token === args[1]) {
+      if (!c.expiredNativeSeekTokens?.has(args[1]) && (!c.latestNativeSeek || c.latestNativeSeek.token === args[1])) {
         c.nativeClock = { position: Number(args[3]), at: performance.now(), playing: !!c.nativeClock?.playing };
       }
     }
@@ -1400,7 +1620,8 @@ plugin.onLoad(() => {
     } else if (command === 'audioplayer.onSeek') {
       c.nativeReports = [];
       c.nativeSeekTokens?.delete(args[1]);
-      const isLatestToken = !c.latestNativeSeek || c.latestNativeSeek.token === args[1];
+      const isLatestToken = !c.expiredNativeSeekTokens?.has(args[1])
+        && (!c.latestNativeSeek || c.latestNativeSeek.token === args[1]);
       c.seekStableAt = performance.now() + 400;
       if (isLatestToken && Number(args[2]) === 0) { S.nativePosition = Number(args[3]); S.nativeAt = performance.now(); }
     }
@@ -1437,6 +1658,65 @@ plugin.onLoad(() => {
         void restoreNative('resume-buffer-unavailable', true);
     });
   }
+  function addBoundedToken(set, token, limit = 64) {
+    set.add(token);
+    if (set.size > limit) set.delete(set.values().next().value);
+  }
+  async function seekNativeSystem(c, value) {
+    if (!c || c.owns || S.current !== c || S.phase !== 'native' || !Number.isFinite(Number(value))) return false;
+    const epoch = S.epoch;
+    const prevRev = S.revision;
+    S.revision++;
+    if (c.pauseAfterClaimRevision === prevRev && !S.nativePlaying) c.pauseAfterClaimRevision = S.revision;
+    const seekRev = ++S.seekRevision;
+    const offset = Math.max(0, Math.min(c.duration - 0.001, Number(value)));
+    const seekToken = `${c.id}|seek|system-native-${seekRev}`;
+    c.latestNativeSeek = { token: seekToken, seekRevision: seekRev, target: offset };
+    c.nativeSeekTokens ||= new Set(); c.nativeSeekTokens.add(seekToken);
+    c.nativeSeekHandled ||= new Set(); addBoundedToken(c.nativeSeekHandled, seekToken);
+    addBoundedToken(managedNativeSeekTokens, seekToken, 128);
+    c.seekStableAt = performance.now() + 400;
+    media?.sync(true);
+    const run = (async () => {
+      try {
+        const args = await eventCall(
+          'audioplayer.seek',
+          [c.id, seekToken, offset],
+          'audioplayer.onSeek',
+          a => String(a[0]) === c.id && a[1] === seekToken,
+        );
+        c.nativeSeekTokens.delete(seekToken);
+        if (S.current !== c || S.epoch !== epoch || c.owns) return false;
+        const code = Number(args[2]);
+        const landed = Number.isFinite(Number(args[3])) ? Number(args[3]) : offset;
+        if (code === 0) {
+          if (S.seekRevision === seekRev) {
+            S.nativePosition = landed;
+            S.nativeAt = performance.now();
+            c.seekStableAt = performance.now() + 400;
+            if (sliderActiveFor(c)) deferSliderProgress(c);
+            else bridge.emit('audioplayer.onPlayProgress', [c.id, landed.toFixed(3), '1.0000', true]);
+            media?.sync(true);
+          }
+          return true;
+        }
+        return false;
+      } catch (error) {
+        c.nativeSeekTokens.delete(seekToken);
+        c.expiredNativeSeekTokens ||= new Set();
+        addBoundedToken(c.expiredNativeSeekTokens, seekToken);
+        if (c.latestNativeSeek?.token === seekToken) c.latestNativeSeek = { ...c.latestNativeSeek, expired: true };
+        trace('native-system-seek-error', { id: c.id, reason: error.message });
+        return false;
+      }
+    })();
+    c.takeoverSeek = run;
+    try {
+      return await run;
+    } finally {
+      if (c.takeoverSeek === run) c.takeoverSeek = null;
+    }
+  }
   async function seekOwned(c, value, token, requestId = 0) {
     if (!Number.isFinite(Number(value))) throw new Error('invalid-seek');
     const seekRevision = ++S.seekRevision, epoch = S.epoch;
@@ -1468,7 +1748,35 @@ plugin.onLoad(() => {
           await streamControl.prepare(c, offset, valid, { purpose: 'seek', requestId });
           if (!valid()) throw globalThis.GaplessMacStreamControl.failure('stale');
         } catch (error) {
-          if (error.cancelled || !valid()) throw error;
+          if (error.cancelled || !valid()) {
+            if (c.seekDrainedPlaying) {
+              if (valid()) {
+                c.seekDrainedPlaying = false;
+                if (request.playing && request.pauseRevision === (c.pauseRevision || 0)) {
+                  await restoreNative('seek-cancelled-after-underrun', true, offset);
+                  if (validRecovery(c, epoch) && c.recoverySucceeded) return offset;
+                }
+              } else if (
+                S.current === c && c.owns && S.epoch === epoch && S.seekRevision !== seekRevision
+                && request.playing && request.pauseRevision === (c.pauseRevision || 0)
+              ) {
+                c.carriedSeekPlay = { pauseRevision: c.pauseRevision || 0 };
+                queueMicrotask(() => {
+                  if (
+                    S.current === c && S.epoch === epoch && c.owns && S.phase === 'owned'
+                    && c.seekDrainedPlaying && !c.playing && !c.node && !c.pendingOwnedSeek
+                    && !media?.hasPendingSeek?.(instanceKeyOf(c))
+                    && request.pauseRevision === (c.pauseRevision || 0)
+                  ) {
+                    c.seekDrainedPlaying = false;
+                    void restoreNative('seek-cancelled-after-underrun', true, offset);
+                  }
+                });
+              }
+            }
+            throw error;
+          }
+          c.seekDrainedPlaying = false;
           await restoreNative('seek-buffer-unavailable', request.playing, offset);
           if (!validRecovery(c, epoch) || !c.recoverySucceeded) throw error;
           return offset;
@@ -1477,6 +1785,7 @@ plugin.onLoad(() => {
         S.revision++;
         if (c.pauseAfterClaimRevision != null && c.loadIntent === false) c.pauseAfterClaimRevision = S.revision;
         c.resumingPlay = false; c.resumeToken = null;
+        c.seekDrainedPlaying = false;
         // An old sounding node may end while target data is being prepared, or Play
         // may arrive mid-buffering. Keep the Seek's latest transport intent.
         cancelScheduled();
@@ -1655,6 +1964,7 @@ plugin.onLoad(() => {
     if (msg.command === 'audioplayer.setVolume') {
       clock.setVolume(Number(p[2]));
       if (S.nativeGate || c?.owns) {
+        S.nativeVolumeDirty = true;
         try { localStorage.setItem(gateRecoveryKey, String(clock.volume)); } catch { /* Optional crash recovery. */ }
         ack(msg); bridge.emit('audioplayer.onVolume', [p[0] || '', p[1] || '', 0, clock.volume]); return true;
       }
@@ -1723,7 +2033,7 @@ plugin.onLoad(() => {
       }
       return false;
     }
-    if (!c?.owns && !c?.blocked && c?.info && S.phase === 'native' && !S.nativePlaying && !S.starting
+    if (!c?.owns && !c?.blocked && !c?.uncachedNative && c?.info && S.phase === 'native' && !S.nativePlaying && !S.starting
       && allowed(c.info) && msg.command === 'audioplayer.play' && (!p[0] || String(p[0]) === c.id)) {
       // A confirmed paused native source need not start just to hand it off.
       // Resume directly into Web at its saved position and listening-time base.
@@ -1736,9 +2046,11 @@ plugin.onLoad(() => {
         S.revision++;
         if (c) {
           c.suppressPausedNativeProgress = false;
-          if (msg.command === 'audioplayer.pause' && (c.pendingSdkLoad || c.pendingWebLoad || c.nativeLoadPlayPending)) {
-            c.pauseAfterClaimRevision = S.revision;
+          if (msg.command === 'audioplayer.pause') {
+            c.loadIntent = false;
+            if (c.pendingSdkLoad || c.pendingWebLoad || c.nativeLoadPlayPending) c.pauseAfterClaimRevision = S.revision;
           } else if (msg.command === 'audioplayer.play') {
+            c.loadIntent = true;
             c.pauseAfterClaimRevision = null;
           } else if (msg.command === 'audioplayer.seek' && c.pauseAfterClaimRevision != null && !S.nativePlaying) {
             c.pauseAfterClaimRevision = S.revision;
@@ -1753,10 +2065,14 @@ plugin.onLoad(() => {
           const reqTarget = Number.isFinite(Number(p[2])) ? Math.max(0, Math.min(c.duration - 0.001, Number(p[2]))) : nativePosition();
           c.latestNativeSeek = { token: seekToken, seekRevision: seekRev, target: reqTarget };
           c.nativeSeekTokens ||= new Set(); c.nativeSeekTokens.add(seekToken);
-          c.nativeSeekHandled ||= new Set(); c.nativeSeekHandled.add(seekToken);
+          c.nativeSeekHandled ||= new Set(); addBoundedToken(c.nativeSeekHandled, seekToken);
+          addBoundedToken(managedNativeSeekTokens, seekToken, 128);
           c.seekStableAt = performance.now() + 400;
           setTimeout(() => {
             if (S.current === c && S.epoch === epoch && c.nativeSeekTokens.delete(seekToken)) {
+              c.expiredNativeSeekTokens ||= new Set();
+              addBoundedToken(c.expiredNativeSeekTokens, seekToken);
+              if (c.latestNativeSeek?.token === seekToken) c.latestNativeSeek = { ...c.latestNativeSeek, expired: true };
               c.seekStableAt = performance.now() + 400;
               trace('native-user-seek-timeout', { id: c.id });
             }
@@ -1853,6 +2169,7 @@ plugin.onLoad(() => {
       const activeSeek = c.pendingOwnedSeek?.seekRevision === S.seekRevision ? c.pendingOwnedSeek : null;
       c.pauseRevision = (c.pauseRevision || 0) + 1;
       c.carriedSeekPlay = null;
+      c.seekDrainedPlaying = false;
       c.restoreSnapshot = false; c.loadAt = null;
       c.loadIntent = false; c.transitioning = false; c.awaitingLoadPlay = false; c.resumingPlay = false; c.resumeToken = null;
       if (activeSeek) {
@@ -1891,6 +2208,7 @@ plugin.onLoad(() => {
       nativeFill.remember(c.entry, c.account, c.requestedLevel);
       const intent = c.playing || c.loadIntent;
       c.carriedSeekPlay = null;
+      c.seekDrainedPlaying = false;
       c.restoreSnapshot = false;
       c.awaitingLoadPlay = false; c.resumingPlay = false; c.resumeToken = null; c.sdkLoadPlayPending = false;
       clearSliderInteraction();
@@ -1922,6 +2240,42 @@ plugin.onLoad(() => {
       if (S.current?.owns && !S.current.transitioning && S.current.entry?.stream?.error) { void restoreNative('stream-source-failed'); return; }
       if (S.scheduled?.entry?.stream?.error) cancelScheduled();
       if (S.current?.owns && !S.claim) progress(S.current);
+      if (
+        S.current?.uncachedNative &&
+        !S.current.owns &&
+        S.phase === 'native' &&
+        !S.current.preparing &&
+        !S.current.uncachedChecking &&
+        !S.current.entry &&
+        !S.current.blocked &&
+        S.enabled &&
+        S.compatible &&
+        allowed(S.current.info) &&
+        nativeCache &&
+        performance.now() >= (S.current.uncachedCheckAt || 0)
+      ) {
+        const targetTrack = S.current, checkEpoch = S.epoch;
+        targetTrack.uncachedChecking = true;
+        targetTrack.uncachedCheckAt = performance.now() + 2000;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 1500);
+        void nativeCache.hasComplete(ref(targetTrack), targetTrack.info, controller.signal).then(complete => {
+          if (S.current !== targetTrack || S.epoch !== checkEpoch || targetTrack.owns || !targetTrack.uncachedNative) return;
+          if (!complete) return;
+          targetTrack.uncachedNative = false;
+          // Discard any stale partial native-source entry so prepareCurrent opens the complete .uc! directly.
+          const stale = resources.lookup(ref(targetTrack), targetTrack.info);
+          if (stale && stale.origin === 'native-source' && !stale.stream?.done) {
+            stale.discardOnUnpin = true;
+            if (!stale.pins) resources.entries.delete(stale.key);
+          }
+          trace('uncached-disk-complete', { id: targetTrack.id, level: targetTrack.requestedLevel });
+          void prepareCurrent(targetTrack);
+        }).catch(() => {}).finally(() => {
+          clearTimeout(timer);
+          targetTrack.uncachedChecking = false;
+        });
+      }
       void takeover(); scheduleNext(); prefetch();
       checkLocalVersion(S.current?.entry); checkLocalVersion(S.scheduled?.entry); nativeFill.maybe();
       media?.sync();
@@ -1936,7 +2290,7 @@ plugin.onLoad(() => {
       try { updateEnvironment(); scheduleNext(); prefetch(); } catch (error) { bridge.onError(error); }
     });
     clock.setVolume(Number(state()?.playing?.playingVolume ?? clock.volume));
-    if (S.current && !S.current.owns && !S.current.entry && allowed(S.current.info)) {
+    if (S.current && !S.current.owns && !S.current.entry && !S.current.uncachedNative && allowed(S.current.info)) {
       S.current.account = S.account; void prepareCurrent(S.current);
     }
     trace('capabilities', { compatible: S.compatible });

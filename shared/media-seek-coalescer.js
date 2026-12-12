@@ -6,7 +6,8 @@
   const DEFAULT_DUPLICATE_WINDOW_MS = 80;
   const DEFAULT_SEEK_TOLERANCE = 0.02;
   const DEFAULT_GRACE_MS = 180;
-  const DEFAULT_TIMER_COMMIT_DEDUP_MS = 2500;
+  const DEFAULT_TIMER_COMMIT_DEDUP_MS = 250;
+  const DEFAULT_TIMER_COMMIT_POSITION_TOLERANCE = 0.25;
 
   class MediaSeekCoalescer {
     constructor(options = {}) {
@@ -15,6 +16,8 @@
       this.tolerance = options.tolerance ?? DEFAULT_SEEK_TOLERANCE;
       this.graceMs = options.graceMs ?? DEFAULT_GRACE_MS;
       this.timerCommitDedupMs = options.timerCommitDedupMs ?? DEFAULT_TIMER_COMMIT_DEDUP_MS;
+      this.timerCommitPositionTolerance =
+        options.timerCommitPositionTolerance ?? DEFAULT_TIMER_COMMIT_POSITION_TOLERANCE;
       this.now = options.now ?? (() => performance.now());
       this.setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
       this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
@@ -123,7 +126,9 @@
       // Only deduplicate a trailing release (fastSeek=false) that directly completes an
       // earlier 180ms fastSeek timer commit for the exact same gesture & target with no
       // newer seek queued behind it. If that timer commit is still in flight, stash the
-      // release so it retries once if the in-flight commit fails/cancels.
+      // release so it retries once if the in-flight commit fails/cancels. Once playback has
+      // moved away from the timer-committed target, a discrete click back to that target is
+      // a fresh seek and must NOT be swallowed.
       if (
         !hadScrub &&
         !this.pending &&
@@ -136,16 +141,19 @@
           this.onOptimisticPosition?.(instanceKey, value);
           return false;
         }
-        if (now - this.timerCommit.doneAt < this.timerCommitDedupMs) {
+        const nearTimerTarget =
+          !Number.isFinite(currentPosition) ||
+          Math.abs(currentPosition - this.timerCommit.value) < this.timerCommitPositionTolerance;
+        if (now - this.timerCommit.doneAt < this.timerCommitDedupMs && nearTimerTarget) {
           this.timerCommit = null;
-          this.onOptimisticPosition?.(instanceKey, value);
+          this.onOptimisticPosition?.(null, null);
           return false;
         }
       }
       this.timerCommit = null;
 
       if (!hadScrub && !this.seeking && !this.pending && Math.abs(currentPosition - value) < this.tolerance) {
-        this.onOptimisticPosition?.(instanceKey, value);
+        this.onOptimisticPosition?.(null, null);
         return false;
       }
 
