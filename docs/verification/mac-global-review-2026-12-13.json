@@ -1,0 +1,95 @@
+{
+  "date": "2026-12-13",
+  "platform": "mac",
+  "clientVersion": "3.1.12 (3444)",
+  "hostVersion": "BetterNCM-mac 0.1.7",
+  "scope": "Mac only. Windows not packaged, installed or operated.",
+  "package": {
+    "testedBuild": {
+      "manifestVersion": "0.3.23",
+      "note": "working-tree build used for all cases below",
+      "pluginSha256": "a430a1c514d9d72bd34f464587dca98ec26c103eb5d9834a9b7b5d46218d268b",
+      "runtimePlayerJsSha256": "72986f107046e513cf21069625455a0cbbcb47152364678899aa96559b613c09"
+    },
+    "release": {
+      "version": "0.3.24",
+      "note": "same source with only the manifest version changed; installed, cold restarted, takeover smoke test passed, lastFallback null",
+      "package": "releases/gapless-player-mac-0.3.24.plugin",
+      "pluginSha256": "dbdf62d5521e4da0bf237315d4ccf86011dc7e818401c33673db7a851403e774",
+      "runtimePlayerJsSha256": "f798ff25ef2b87a5b9f16cc9dbaeba3742cc555a17c464480d82115f0440db54",
+      "runtimeVersion": "0.3.24",
+      "runtimeMatchesPackage": true
+    },
+    "rollback": "gapless-backups/gapless-player-mac-0.3.23-release-pre-review-20261213.plugin",
+    "loadNote": "host skips re-extraction for an unchanged version; ran bncm-mac reload, then full quit/relaunch"
+  },
+  "probe": {
+    "method": "read-only MediaRemote GetNowPlayingInfo/ApplicationIsPlaying via /usr/bin/perl DynaLoader, 30 ms polling; records rate/duration/elapsed and a hash of item identity only",
+    "commandsSentBy": "MRMediaRemoteSendCommand play/pause/next/seek",
+    "alignment": "performance.timeOrigin"
+  },
+  "results": [
+    {
+      "case": "double next via Control Center (~440 ms apart)",
+      "advancedTracks": 2,
+      "expected": 2,
+      "fallback": false
+    },
+    {
+      "case": "pause/play via Control Center",
+      "executedEach": 1,
+      "extraBlips": 0
+    },
+    {
+      "case": "uncached start",
+      "nativeBatches": 2,
+      "parks": 1,
+      "blipsFirst4s": 6,
+      "baseline0323": "~6",
+      "nowPlayingChangesAfterPark": 0,
+      "observedSeconds": 12
+    },
+    {
+      "case": "uncached start then Control Center seek 200 s at +2.7 s",
+      "seekBounce": false,
+      "parks": 1,
+      "gapHit": false,
+      "nowPlayingChangesAfterPark": 0,
+      "observedSeconds": 18
+    },
+    {
+      "case": "cached Control Center seek 150 s",
+      "seekBounce": false,
+      "nowPlayingChangesAfter": 0,
+      "observedSeconds": 25
+    },
+    {
+      "case": "natural gapless boundary (cached)",
+      "scheduledGapFrames": 0,
+      "claimDelayMs": 148.6,
+      "boundaryBlips": 0,
+      "midTrackChanges": 0,
+      "observedSeconds": 33
+    },
+    {
+      "case": "plugin cacheClearRequested during native batch (storage.clearCache NOT forwarded)",
+      "hook": "prepared",
+      "interruptedAtClear": false,
+      "followUp": "no onclearcache -> native-only-cache-clear-timeout at 10 s -> current stream restored to native seamlessly (confirmed); test artefact, fault cleared by restart",
+      "nextPrefetch": "native-only-cache-read-timeout (backoff), no mid-track retry"
+    }
+  ],
+  "notCovered": [
+    "next-track prefetch failure during normal playback",
+    "mid-track seek into a native cache gap",
+    "full host cache clear (destructive)",
+    "audio loopback"
+  ],
+  "restored": {
+    "track": "original",
+    "positionSeconds": 150.98,
+    "paused": true,
+    "requestedLevel": "hires",
+    "mode": "playCycle"
+  }
+}
