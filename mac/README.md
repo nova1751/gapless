@@ -1,8 +1,10 @@
-# macOS 无缝播放 0.3.23
+# macOS 无缝播放 0.3.24
 
-当前源码、交付包、安装及运行版本为 **0.3.23**。修复控制中心「暂停→播放」闪烁、拖进度回弹和一次「下一首」连跳两首，并在 Mac 3.1.12 重启加载核对；宿主 0.1.7、管理入口 1.2.1。[版本与哈希](../docs/versions.json)。
+当前源码、交付包、安装及运行版本为 **0.3.24**（全局审查修正），已在 Mac 3.1.12 重启加载核对；宿主 0.1.7、管理入口 1.2.1。[版本与哈希](../docs/versions.json)。
 
 ## 本次更新
+
+0.3.24 全局审查修正：原生取数 8 秒超时不再被当作取消而改走 CDN，改为退避重试（第 3 次才永久）；下一首失败后曲中不再反复重试；停靠在队列忙时延后，不再丢失；媒体会话释放时清除旧去重记录；清缓存准备失败只记录，不打断播放。实机：连按两次下一首恰好前进两首，未缓存曲在原生任务结束后只停靠一次，控制中心拖进度无回弹，无缝跨曲 0 帧。详见 [全局审查](../docs/GLOBAL_REVIEW_2026-12-13.md)。
 
 0.3.23 根因是原生播放器与页面共用进程内的系统「正在播放」条目，原生每次动作都写入自身闲置状态。接管期间截留宿主 `player.setInfo` 等迷你播放器调用并在回原生时重放；隐藏缓存任务后 park 空条目、连续任务只 park 一次；后台补齐只在曲首 20 秒窗口内启动，顺序为当前曲 → 下一首 → 前曲，MP3 补齐移到下一首曲首；系统命令跨通道 1 秒去重。未缓存曲首仍有约 2 秒短闪。详见 [0.3.23 记录](../docs/MAC_NOWPLAYING_CACHE_WINDOW_0.3.23.md)，Windows 对应设计见 [实现参考](../docs/WINDOWS_NOWPLAYING_CACHE_WINDOW_REFERENCE.md)。
 
@@ -44,9 +46,9 @@ python3 mac/package.py
 python3 mac/install-menu.py
 ```
 
-1. 生成 `dist/gapless-player-mac-0.3.23.plugin`，交付副本见 [0.3.23 包](../releases/gapless-player-mac-0.3.23.plugin)。复制到 `~/Library/Application Support/BetterNCM-mac/plugins/`；同 slug 只留一个活动版本，旧包移到目录之外。本机已保留旧包用于回退。
+1. 生成 `dist/gapless-player-mac-0.3.24.plugin`，交付副本见 [0.3.24 包](../releases/gapless-player-mac-0.3.24.plugin)。复制到 `~/Library/Application Support/BetterNCM-mac/plugins/`；同 slug 只留一个活动版本，旧包移到目录之外。本机已保留旧包用于回退。
 2. 菜单安装脚本只写 `/Applications/BetterNCM.app/Contents/Resources/app/src/prelude/gapless-plugin-menu.js`，不改宿主原文件，不修改 CSP。`--market` 仅将指定 profile 的 `mac.pluginManager` 保存为 `true`，复用已内置的 PluginMarket，其他配置不变；不加该参数仅更新菜单，保留市场原有设置。宿主 API／自动发现接口不匹配时退出，保留原菜单。非默认安装位置可加 `--app /path/to/BetterNCM.app`；自定义 profile 加 `--profile /path/to/profile`。
-3. 由宿主重载插件并刷新页面，或正常退出后重新打开。核对菜单安装版本、`gaplessMac.version` 和 [当前状态](../docs/CURRENT_STATUS.md)。初次真实输入之前 Web Audio 可以等待授权，不主动发声。
+3. 由宿主重载插件并刷新页面，或正常退出后重新打开。同版本号覆盖安装时宿主不会重新解压，需先执行 `bncm-mac reload`。核对菜单安装版本、`gaplessMac.version` 和 [当前状态](../docs/CURRENT_STATUS.md)。初次真实输入之前 Web Audio 可以等待授权，不主动发声。
 
 移除菜单扩展：`python3 mac/install-menu.py --remove`，下次重载恢复宿主原菜单；已保存的市场启用设置保留，无缝播放包与其独立。播放器回退可关闭无缝开关，或正常退出后换回插件目录之外的旧包。本机已保留旧包。宿主升级可能移除独立 prelude；升级后需重新检查接口并安装。
 

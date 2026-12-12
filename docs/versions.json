@@ -1,28 +1,28 @@
 {
   "date": "2026-12-13",
-  "baseMain": "8a63b7c",
+  "baseMain": "30db71c",
   "mac": {
-    "sourceVersion": "0.3.23",
-    "installedVersion": "0.3.23",
-    "runtimeVersion": "0.3.23",
-    "package": "releases/gapless-player-mac-0.3.23.plugin",
-    "packageSha256": "06c9b3b6e6a8c36f821494e44e3516de0e0961e543cf0a8affb660f30e21e292",
+    "sourceVersion": "0.3.24",
+    "installedVersion": "0.3.24",
+    "runtimeVersion": "0.3.24",
+    "package": "releases/gapless-player-mac-0.3.24.plugin",
+    "packageSha256": "dbdf62d5521e4da0bf237315d4ccf86011dc7e818401c33673db7a851403e774",
     "runtimeMatchesPackage": true,
     "clientVersion": "3.1.12 (3444)",
     "hostVersion": "0.1.7",
     "menuVersion": "1.2.1",
     "menuSha256": "cf966fbefd0b8f2cdf50c8276c9f1bdbe729d33f5d73d7f6ffb6ce1c22329a9f",
-    "evidence": "docs/verification/mac-nowplaying-0.3.23.json",
+    "evidence": "docs/verification/mac-global-review-2026-12-13.json",
     "menuEvidence": "docs/verification/mac-quick-menu-1.2.1.json",
     "marketPluginVersion": "0.8.0",
     "marketExposed": true,
     "marketPluginEnabled": true,
     "managerAvailable": true,
     "runtimeFilesMatchPackage": true,
-    "verificationScope": "Installed and app-restarted on Mac 3.1.12; runtime player.js SHA256 matches the 0.3.23 package. Read-only MediaRemote probe aligned with plugin trace: cached starts/switches and gapless transitions 0 paused blips; uncached track start ~6 blips within 2.2 s then 0; Control Center seek no bounce; single next/previous skip once. Next-track fill and deferred MP3 fill only logic-checked. No audio recording. Windows not operated."
+    "verificationScope": "Global review fixes. Installed and cold-restarted on Mac 3.1.12; runtime player.js matches the 0.3.24 package. Read-only MediaRemote probe aligned with plugin trace (tested on the identical working-tree build): double Control Center next skips exactly two; uncached start parks once after the native lane idles, then 0 Now Playing changes (start blips match the 0.3.23 baseline); Control Center seek no bounce; gapless boundary 0 frames, claim 148.6 ms, 0 boundary blips; plugin cache-clear hook during a native batch does not interrupt playback. Real host cache clear, mid-track gap fill, next-track prefetch failure during normal playback and audio loopback not covered. Windows not operated."
   },
   "windows": {
-    "sourceVersion": "0.4.35",
+    "sourceVersion": "0.4.36",
     "installedVersion": "0.4.34",
     "runtimeVersion": "0.4.34",
     "packageSha256": "624F9A27BAEC7A80AB1CBDD68ED9FF8767F79817BD86B31D7CCDE7365C50DC3A",
@@ -46,7 +46,7 @@
     "hostVersion": "1.3.4",
     "verificationScope": "Installed and restarted 0.4.34 on 3.1.44 (includes 0.4.33 bounded Range reader); runtime manifest, main and startup files match package SHA256. Live diagnostics confirmed load, native selector connection and title-bar menu mount. Fixes mid-song native-only-cache-range-timeout fallback by refreshing live musicurl in NativeByteSource.updateSource() on warm reuse/claim/prepare, nudging past stalled cached boundaries with seekIntoGap(), rejecting batches with <250ms remaining before read deadline, and allowing 1 transient ensure() timeout retry while >=2s runway remains.",
     "runtimeMatchesCurrentSource": false,
-    "sourceOnlyChanges": "0.4.35 includes the shared exact-frame-boundary seekIntoGap fix. It was not packaged or operated on Windows in this turn; installed/runtime evidence remains 0.4.34."
+    "sourceOnlyChanges": "0.4.36 adds the global-review fixes (cache-timeout kept as native-only timeout with backoff, fallback re-seek after Web load, idle release after End/claim timeout, Stop fault kept across toggle) on top of the 0.4.35 seekIntoGap fix. Not packaged or operated on Windows; see docs/WINDOWS_GLOBAL_REVIEW_0.4.36.md. Installed/runtime evidence remains 0.4.34."
   },
   "historicalAudioEvidence": {
     "macOutputABVersion": "0.3.7",
@@ -65,6 +65,8 @@
     "Mac 0.3.13 adds verified native heart-mode target selection, keeps boundary identity across renumbering, avoids timer-clamped MD5 work, removes lyric-page startup gating and preserves unsuperseded recovery intent. Cache index text uses existing mounted streaming route, not host readFileSync. Windows 0.4.21 kept unchanged in this Mac turn.",
     "Mac 0.3.14 refreshes native indexes once for transient mounted-file failures within the original deadline; normal reads add no wait. Persistent file/host failures still restore native.",
     "Mac 0.3.20 installed after latest-main review, preserving latency optimizations while restoring file-version, deadline, unknown-version and load-ownership guards. Shared bounded Range receiving is Windows source 0.4.33 only.",
-    "Mac 0.3.22 installs the 0.3.21 mid-song cache-gap retry and fixes the exact frame-boundary case; the same one-line shared fix is Windows source 0.4.35 only."
+    "Mac 0.3.22 installs the 0.3.21 mid-song cache-gap retry and fixes the exact frame-boundary case; the same one-line shared fix is Windows source 0.4.35 only.",
+    "Mac 0.3.24 / Windows source 0.4.36: global review fixes; Mac verified on device, Windows source only.",
+    "releases/ keeps only the current Mac package and the previous one for rollback; older packages are in git history (their SHA256 stay in docs/verification)."
   ]
 }
