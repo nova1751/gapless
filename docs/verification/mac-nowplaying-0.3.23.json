@@ -1,0 +1,54 @@
+{
+  "date": "2026-12-13",
+  "baseMain": "8a63b7c",
+  "platform": "mac",
+  "clientVersion": "3.1.12 (3444)",
+  "hostVersion": "0.1.7",
+  "probe": {
+    "method": "read-only MediaRemote MRMediaRemoteGetNowPlayingInfo/ApplicationIsPlaying via Apple-signed /usr/bin/perl loader, 30 ms polling, aligned to plugin trace by performance.timeOrigin",
+    "commandsSentBy": "MRMediaRemoteSendCommand play/pause/seek/next/previous (Control Center equivalent)"
+  },
+  "rootCause": {
+    "sharedPublisher": "native player and Chromium share one in-process MPNowPlayingInfoCenter; last writer wins",
+    "nativeWrites": {
+      "player.setInfo": "playing=0 rate=0 within ~10-30 ms",
+      "player.setCover|setCurrentPlay|setLikeMark": "no paused write when sent alone",
+      "hiddenCacheJobLoad": "full entry overwritten (8 keys, stale title, rate 0)",
+      "parkLoadAfterStop": "playing=0",
+      "stoppedJobItem": "answers Control Center seek/play/pause and rewrites paused/old position"
+    },
+    "repairLatencyMs": {
+      "positionOnly": { "playing": 140, "titleAndElapsed": 680 },
+      "pausedPlayingToggle": { "playing": 150, "titleAndElapsed": 650 },
+      "identicalMetadata": "no effect (deduplicated)",
+      "zeroWidthTitle": { "titleAndElapsed": 590, "playing": "not restored" }
+    },
+    "duplicateCommandGapMs": [89, 170]
+  },
+  "results": {
+    "cachedStartsAndSwitches": { "count": 8, "pausedBlips": 0 },
+    "gaplessTransitionIntoPrefetchedTrack": { "pausedBlips": 0, "nativeJobsNext40s": 0 },
+    "uncachedTrackStart": { "pausedBlips": 6, "windowSeconds": 2.2 },
+    "afterStartWindow": { "seconds": 53, "pausedBlips": 0, "nativeJobs": 0 },
+    "controlCenterSeekInParkGapAndLater": { "bounce": false },
+    "singleNextPrevNext": { "skipsEach": 1 }
+  },
+  "package": {
+    "path": "releases/gapless-player-mac-0.3.23.plugin",
+    "sha256": "06c9b3b6e6a8c36f821494e44e3516de0e0961e543cf0a8affb660f30e21e292",
+    "activePackageMatches": true,
+    "runtimeVersion": "0.3.23",
+    "runtimePlayerSha256MatchesPackage": true
+  },
+  "smoke": { "phase": "owned", "playing": true, "lastFallback": null, "cacheFailures": 0, "nowPlayingPlaying": true },
+  "scope": {
+    "appRestarted": true,
+    "playbackStarted": true,
+    "naturalBoundaryObserved": true,
+    "systemControlsInteracted": true,
+    "nextTrackFillPathTriggered": false,
+    "mp3DeferredFillTriggered": false,
+    "audioRecorded": false,
+    "windowsOperated": false
+  }
+}

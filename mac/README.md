@@ -1,8 +1,10 @@
-# macOS 无缝播放 0.3.22
+# macOS 无缝播放 0.3.23
 
-当前源码、交付包、安装及运行版本为 **0.3.22**。在 0.3.21 曲中缺口防超时方案上补齐精确 FLAC 帧边界推进，并在 Mac 3.1.12 重新加载核对；宿主 0.1.7、管理入口 1.2.1。[版本与哈希](../docs/versions.json)。
+当前源码、交付包、安装及运行版本为 **0.3.23**。修复控制中心「暂停→播放」闪烁、拖进度回弹和一次「下一首」连跳两首，并在 Mac 3.1.12 重启加载核对；宿主 0.1.7、管理入口 1.2.1。[版本与哈希](../docs/versions.json)。
 
 ## 本次更新
+
+0.3.23 根因是原生播放器与页面共用进程内的系统「正在播放」条目，原生每次动作都写入自身闲置状态。接管期间截留宿主 `player.setInfo` 等迷你播放器调用并在回原生时重放；隐藏缓存任务后 park 空条目、连续任务只 park 一次；后台补齐只在曲首 20 秒窗口内启动，顺序为当前曲 → 下一首 → 前曲，MP3 补齐移到下一首曲首；系统命令跨通道 1 秒去重。未缓存曲首仍有约 2 秒短闪。详见 [0.3.23 记录](../docs/MAC_NOWPLAYING_CACHE_WINDOW_0.3.23.md)，Windows 对应设计见 [实现参考](../docs/WINDOWS_NOWPLAYING_CACHE_WINDOW_REFERENCE.md)。
 
 0.3.22 补齐 `seekIntoGap()` 的精确帧边界：缺口起点恰好等于索引点时也向帧内推进，避免第二次 Seek 仍返回同一位置而零进展。该共享修正对应 Windows 源码 0.4.35。
 
@@ -42,7 +44,7 @@ python3 mac/package.py
 python3 mac/install-menu.py
 ```
 
-1. 生成 `dist/gapless-player-mac-0.3.22.plugin`，交付副本见 [0.3.22 包](../releases/gapless-player-mac-0.3.22.plugin)。复制到 `~/Library/Application Support/BetterNCM-mac/plugins/`；同 slug 只留一个活动版本，旧包移到目录之外。本机已保留旧包用于回退。
+1. 生成 `dist/gapless-player-mac-0.3.23.plugin`，交付副本见 [0.3.23 包](../releases/gapless-player-mac-0.3.23.plugin)。复制到 `~/Library/Application Support/BetterNCM-mac/plugins/`；同 slug 只留一个活动版本，旧包移到目录之外。本机已保留旧包用于回退。
 2. 菜单安装脚本只写 `/Applications/BetterNCM.app/Contents/Resources/app/src/prelude/gapless-plugin-menu.js`，不改宿主原文件，不修改 CSP。`--market` 仅将指定 profile 的 `mac.pluginManager` 保存为 `true`，复用已内置的 PluginMarket，其他配置不变；不加该参数仅更新菜单，保留市场原有设置。宿主 API／自动发现接口不匹配时退出，保留原菜单。非默认安装位置可加 `--app /path/to/BetterNCM.app`；自定义 profile 加 `--profile /path/to/profile`。
 3. 由宿主重载插件并刷新页面，或正常退出后重新打开。核对菜单安装版本、`gaplessMac.version` 和 [当前状态](../docs/CURRENT_STATUS.md)。初次真实输入之前 Web Audio 可以等待授权，不主动发声。
 
@@ -56,9 +58,11 @@ python3 mac/install-menu.py
 
 编码区块共享 64 MiB，索引路径每首 PCM 32 MiB，其他路径受 512 MiB 管理预算约束。当前曲、用户 Seek 优先；当前 PCM 余量足够后才后台补齐，任务有期限并可取消，不保证退出前整首落盘。同采样率预约连续输出，异率重建上下文可能有短间隔。
 
-无缝开关优先，Web 输出期间不执行冲突的原生音效，保存值供关闭后原生使用。关闭恢复原生并释放工作缓存，重新开启可准备当前曲。系统控制中心进度回跳仍有原生对照问题，不能宣称完全解决。
+无缝开关优先，Web 输出期间不执行冲突的原生音效，保存值供关闭后原生使用。关闭恢复原生并释放工作缓存，重新开启可准备当前曲。0.3.23 后已缓存曲目、无缝跨曲和曲中控制中心保持播放；未缓存曲首约 2 秒内仍会短闪（原生下载必然写入），不能宣称完全消除。
 
 ## 证据
+
+0.3.23 重启加载，包、活动插件与运行 `player.js` 哈希一致。只读 MediaRemote 探针对齐 trace：已缓存开播／切歌 8 次 0 闪烁；无缝跨曲 0 闪烁；未缓存曲约 6 次短闪集中在开头 2.2 秒，之后 53 秒 0 闪烁、0 个原生任务；任务间隙内控制中心 Seek 无回弹；下一首／上一首各只跳一首。下一首补齐与 MP3 延后补齐未被自然触发，仅做逻辑核对；无声音回录。见[机器记录](../docs/verification/mac-nowplaying-0.3.23.json)。
 
 0.3.22 已重新打包、安装并页面重载，包、活动插件及运行 `player.js` 一致；精确索引边界定向检查由 1.000 秒推进至 1.150 秒。保留安装前的暂停曲目、约 5.8 秒位置和音质意图；新页面缓存读取无失败、无回退。本轮没有主动播放、自然跨曲、系统控制或声音回录验收。见[机器记录](../docs/verification/mac-cache-gap-0.3.22.json)。
 
