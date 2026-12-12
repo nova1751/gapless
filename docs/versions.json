@@ -23,30 +23,30 @@
   },
   "windows": {
     "sourceVersion": "0.4.36",
-    "installedVersion": "0.4.34",
-    "runtimeVersion": "0.4.34",
-    "packageSha256": "624F9A27BAEC7A80AB1CBDD68ED9FF8767F79817BD86B31D7CCDE7365C50DC3A",
+    "installedVersion": "0.4.36",
+    "runtimeVersion": "0.4.36",
+    "packageSha256": "E7B106B7CFE4FAA78A5B09860AD30E64F847F89EF6F6353A44612C9FDFACD284",
     "runtimeMatchesPackage": true,
-    "evidence": "docs/CURRENT_STATUS.md",
+    "evidence": "docs/verification/windows-0.4.36-device.json",
     "previousInstallationReported": {
-      "version": "0.4.12",
+      "version": "0.4.34",
       "runtimeFilesChecked": true,
-      "evidence": "docs/HISTORY_STATUS_2026-11-17.md",
-      "sourceCommit": "a9cd8b8",
-      "packageSha256": null,
-      "verificationScope": "Upstream installation narrative; Windows not operated in this Mac turn."
+      "evidence": "docs/CURRENT_STATUS.md",
+      "sourceCommit": "b253d40",
+      "packageSha256": "624F9A27BAEC7A80AB1CBDD68ED9FF8767F79817BD86B31D7CCDE7365C50DC3A",
+      "verificationScope": "Installed and restarted 0.4.34 on 3.1.44.205670; backed up outside plugins directory."
     },
     "lastHashedPlaybackInstallation": {
-      "version": "0.4.10",
-      "sourceCommit": "8685675",
-      "packageSha256": "D2F2DA921AEED8BD2CA17EC497788363C8079AE7605CF47E4FB929972A94D998",
-      "evidence": "docs/verification/windows-candidate-install.json"
+      "version": "0.4.36",
+      "sourceCommit": "98847b5",
+      "packageSha256": "E7B106B7CFE4FAA78A5B09860AD30E64F847F89EF6F6353A44612C9FDFACD284",
+      "evidence": "docs/verification/windows-0.4.36-device.json"
     },
-    "clientVersion": "3.1.44.205670 x64",
+    "clientVersion": "3.1.45.205680 x64",
     "hostVersion": "1.3.4",
-    "verificationScope": "Installed and restarted 0.4.34 on 3.1.44 (includes 0.4.33 bounded Range reader); runtime manifest, main and startup files match package SHA256. Live diagnostics confirmed load, native selector connection and title-bar menu mount. Fixes mid-song native-only-cache-range-timeout fallback by refreshing live musicurl in NativeByteSource.updateSource() on warm reuse/claim/prepare, nudging past stalled cached boundaries with seekIntoGap(), rejecting batches with <250ms remaining before read deadline, and allowing 1 transient ensure() timeout retry while >=2s runway remains.",
-    "runtimeMatchesCurrentSource": false,
-    "sourceOnlyChanges": "0.4.36 adds the global-review fixes (cache-timeout kept as native-only timeout with backoff, fallback re-seek after Web load, idle release after End/claim timeout, Stop fault kept across toggle) on top of the 0.4.35 seekIntoGap fix. Not packaged or operated on Windows; see docs/WINDOWS_GLOBAL_REVIEW_0.4.36.md. Installed/runtime evidence remains 0.4.34."
+    "verificationScope": "Installed and verified 0.4.36 on Windows CloudMusic 3.1.45.205680 + BetterNCM 1.3.4 (runtime manifest/main/startup SHA256 match package). Live device tests passed with zero fallback: complete-cache FLAC fast path (767 ms cold / 14 ms warm), uncached FLAC native-fetch (1599 ms) + 20 s start-window fill (13.89 MB -> 17.65 MB, 0 failures), uncached consecutive & paused seeks (48 ms), near-end 0.8 s seek, natural gapless transition (scheduledGapFrames: 0, claim 377 ms), and toggle disable/restore/re-enable. Embedded Chromium has no WebCodecs AudioDecoder and sampled 128k/320k tracks were served as m4a (handled cleanly by native); online mp3 backfill and acoustic loopback not covered.",
+    "runtimeMatchesCurrentSource": true,
+    "sourceOnlyChanges": null
   },
   "historicalAudioEvidence": {
     "macOutputABVersion": "0.3.7",
@@ -66,7 +66,7 @@
     "Mac 0.3.14 refreshes native indexes once for transient mounted-file failures within the original deadline; normal reads add no wait. Persistent file/host failures still restore native.",
     "Mac 0.3.20 installed after latest-main review, preserving latency optimizations while restoring file-version, deadline, unknown-version and load-ownership guards. Shared bounded Range receiving is Windows source 0.4.33 only.",
     "Mac 0.3.22 installs the 0.3.21 mid-song cache-gap retry and fixes the exact frame-boundary case; the same one-line shared fix is Windows source 0.4.35 only.",
-    "Mac 0.3.24 / Windows source 0.4.36: global review fixes; Mac verified on device, Windows source only.",
+    "Mac 0.3.24 / Windows 0.4.36: both platforms verified on real devices independently (Mac 3.1.12, Windows 3.1.45.205680); shared seekIntoGap retry in native-cache-fill.js syntax/unit/package checked on Windows and not yet re-run on Mac hardware.",
     "releases/ keeps only the current Mac package and the previous one for rollback; older packages are in git history (their SHA256 stay in docs/verification)."
   ]
 }
