@@ -122,7 +122,10 @@
         if (this.jobs.get(requestKey) === job &&
           (!controller.signal.aborted || controller.signal.reason === 'timeout') && error.message !== 'cancelled') {
           const attempts = (failure?.attempts || 0) + 1;
-          const permanent = /^native-only-|unsupported-|decode-/.test(error.message) || attempts >= 3;
+          // A timed-out native read stays native now but may succeed later; it
+          // uses the bounded backoff instead of a permanent mark.
+          const permanent = (/^native-only-|unsupported-|decode-/.test(error.message)
+            && !/^native-only-.*-timeout$/.test(error.message)) || attempts >= 3;
           this.failures.set(requestKey, { identity, reason: error.message, permanent, attempts,
             retryAt: performance.now() + Math.min(120000, 10000 * 2 ** (attempts - 1)) });
         }

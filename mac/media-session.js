@@ -326,6 +326,7 @@
       this.active = false; this.generation++; this.instanceKey = null; this.metadataInstanceKey = null;
       this.positionAt = -Infinity; this.publishedPosition = null; this.publishedDuration = null; this.publishedPlaying = null;
       this.coalescer?.cancel(); this.pendingSeek = null; this.lastSeek = null; this.ready = null;
+      this.lastTransport = null;
       if (this.audio) {
         try { this.audio.pause(); this.audio.removeAttribute('src'); this.audio.load(); } catch { /* Element is being discarded. */ }
         this.audio = null;

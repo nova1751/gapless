@@ -14,7 +14,9 @@
       this.stats = { batches: 0, cancelled: 0, failed: 0, stopFailed: 0 };
     }
     resetFault() {
-      if (!this.active && this.fault) {
+      // An unconfirmed Stop needs a reload (see stop()); a toggle must not reopen
+      // the lane on that item. Matches the Mac native source.
+      if (!this.active && this.fault && this.fault !== 'native-cache-stop-failed') {
         this.fault = null;
         this.trace('native-cache-fault-reset');
       }

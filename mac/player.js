@@ -268,6 +268,9 @@ plugin.onLoad(() => {
         const complete = await nativeCache.read(r, source, signal, full);
         if (complete) return complete;
       } catch (error) {
+        // The shared 8 s deadline can expire during this complete-cache probe; for a
+        // native-eligible FLAC that is a timeout, so do not let it unlock a CDN download.
+        if (canNativeIndex && signal?.reason === 'cache-timeout') throw new Error('native-only-cache-read-timeout');
         if (signal?.aborted || error?.message === 'cancelled' || !canNativeIndex) throw error;
         trace('native-cache-complete-fallback', { id: r.id, reason: error?.message || String(error) });
       }
@@ -416,7 +419,12 @@ plugin.onLoad(() => {
     resources.retain(active ? [ref(S.current)] : []);
     resources.clearCachedData(active); nativeCache?.clear();
     trace('cache-cleared');
-    await nativeSource?.beginClear();
+    try { await nativeSource?.beginClear(); }
+    catch (error) {
+      // A slow auxiliary lane only delays the user's clear. Handing music back
+      // to native would not stop that writer, so keep playback where it is.
+      trace('native-cache-clear-prepare-failed', { reason: error.message });
+    }
   };
   const position = () => S.current?.owns ? clock.position(S.current) : nativePosition();
   const instanceKeyOf = c => c ? `${c.serial || 0}:${S.epoch}:${c.id}` : '';
@@ -962,7 +970,10 @@ plugin.onLoad(() => {
         >= Math.min(c.entry.buffer.length, Math.ceil((currentPos + 6) * c.entry.spec.rate));
     if (!S.enabled || !c?.entry || !next || ['restoring', 'warming', 'pausing'].includes(S.phase)
       || !currentBufferedEnough
-      || resources.lookup(next) || resources.jobs.has(resources.requestKey(next))) return;
+      || resources.lookup(next) || resources.jobs.has(resources.requestKey(next))
+      // One attempt per host Load (which resets failures): a mid-song retry after the
+      // shared backoff is another auxiliary native Load and Control Center flicker.
+      || resources.failures.has(resources.requestKey(next))) return;
     const epoch = S.epoch, queueVersion = S.queueVersion;
     obtain(next).then(() => {
       if (S.epoch === epoch && S.queueVersion === queueVersion) { void takeover(); scheduleNext(); }

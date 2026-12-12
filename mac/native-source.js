@@ -6,7 +6,7 @@
   class NativeSource {
     constructor({ bridge, cache, valid, ensureGate, refresh, priority, trace, canPark = null }) {
       Object.assign(this, { bridge, cache, valid, ensureGate, refresh, priority, trace, canPark });
-      this.parkTimer = null;
+      this.parkTimer = null; this.needsPark = false;
       this.queue = new globalThis.WindowsNativeCacheQueue(this);
       this.active = null; this.retired = new Set(); this.serial = 0; this.fault = null;
       this.prefix = Date.now().toString(36);
@@ -25,6 +25,7 @@
       // Now Playing (paused, old position) for whatever track Web is playing. Replace
       // it with an empty item that never loads, so native has nothing to act on.
       // Its events are retired like a cache job and never reach the host UI.
+      this.needsPark = false;
       const id = 'gp_park_' + this.prefix + '_' + (++this.serial);
       this.retired.add(id);
       if (this.retired.size > 256) this.retired.delete(this.retired.values().next().value);
@@ -37,7 +38,11 @@
       clearTimeout(this.parkTimer);
       this.parkTimer = setTimeout(() => {
         this.parkTimer = null;
-        if (this.active || this.queue.running || this.queue.queue.length) return;
+        // A job may still be re-checking its index after Stop; try again once idle.
+        if (this.active || this.queue.running || this.queue.queue.length) {
+          if (this.needsPark) this.schedulePark();
+          return;
+        }
         // Never load an empty item over native's own playback after a restore.
         if (this.canPark && !this.canPark()) return;
         this.park();
@@ -146,12 +151,17 @@
             this.recentStops = this.recentStops.filter(item => performance.now() - item.at < 2000);
             this.recentStops.push({ source: { songId: source.songId, md5: source.md5, level: source.level }, at: performance.now() });
             await this.bridge.raw('audioplayer.stop', [job.id], 1500);
-            this.schedulePark();
+            this.needsPark = true;
           }
         } catch (error) {
           this.fault = 'native-only-cache-stop-failed';
           throw new Error(this.fault);
-        } finally { if (this.active === job) this.active = null; }
+        } finally {
+          if (this.active === job) this.active = null;
+          // This job cancelled any pending park. Re-arm it for the last stopped
+          // item even if this job failed before its own Load.
+          if (this.needsPark && this.fault !== 'native-only-cache-stop-failed') this.schedulePark();
+        }
       }
       check();
       // Stop is followed by a verified committed index, never by an assumed
@@ -256,6 +266,9 @@
             }
           }
         } catch (error) {
+          // The shared cache deadline aborts this read too; that is a timeout,
+          // not a cancel, so it must not unlock the generic Web fallback.
+          if (requestSignal.reason === 'cache-timeout') throw new Error('native-only-cache-read-timeout');
           if (requestSignal.aborted || !this.valid(source)) throw new Error('cancelled');
           // Do not let the generic cache fallback create a second Web download
           // after native acquisition has already started.

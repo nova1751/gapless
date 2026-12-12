@@ -529,6 +529,9 @@
                   }
                 } catch (metaError) {
                   this.check(job);
+                  // A native read timeout must stay retryable; the full-read fallback would
+                  // turn it into a permanent index-required failure.
+                  if (/^native-only-.*-timeout$/.test(metaError?.message)) throw metaError;
                   this.trace('indexed-metadata-extend-failed', { id: job.ref.id, reason: metaError?.message || String(metaError) });
                   seekPoints = false;
                 } finally {
@@ -602,7 +605,8 @@
                 } catch (error) {
                   this.check(job);
                   this.trace('indexed-unavailable', { id: entry.id });
-                  if (entry.stream.bounded) throw new Error('decode-indexed-unavailable');
+                  // Keep a native read timeout retryable instead of a permanent decode failure.
+                  if (entry.stream.bounded) throw /^native-only-.*-timeout$/.test(error.message) ? error : new Error('decode-indexed-unavailable');
                   if (input.partial) throw new Error('range-header-unavailable');
                 }
               }

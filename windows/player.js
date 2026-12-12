@@ -228,9 +228,13 @@ plugin.onLoad(async () => {
         try { return await nativeBytes.open(info, signal, () => source.trackId(info) === source.trackId(current?.info)
           ? (current?.loading || current?.entry?.stream?.priorityTarget != null ? 100 : 60) : 30); }
         catch (error) {
+          // The shared cache deadline is a timeout, not a cancel; keep it native.
+          if (signal.reason === 'cache-timeout') throw new Error('native-only-cache-read-timeout');
           if (signal.aborted || /^native-cache-(preempted|cleared|cancelled)$/.test(error.message)) throw new Error('cancelled');
           // Do not silently start a second Web download after native acquisition.
-          throw new Error('native-only-cache-provider');
+          // Keep timeout reasons so the shared layer can retry them later.
+          throw new Error(/-timeout$/.test(error.message)
+            ? error.message.replace(/^(native-only-|native-)?/, 'native-only-') : 'native-only-cache-provider');
         }
       }, exactSize: true, indexedReadAheadSeconds: 16, openLocal: source.openLocal, openLocalInput: source.openLocalInput,
       resolve: async () => { throw new Error('native-only-source'); }, acceptRate: () => true,
@@ -673,6 +677,7 @@ plugin.onLoad(async () => {
           clearClaim();
           resources.retain([]);
           trace('claim-timeout');
+          scheduleIdleRelease(c);
           const snap = getSnapshot();
           const target = matchingBoundary(candidate, snap);
           if (enabled() && current === c && target
@@ -681,8 +686,22 @@ plugin.onLoad(async () => {
             Promise.resolve(native.select(target.row)).catch(bridge.report);
           }
         }, 2200);
-      } else clock.stop(candidate?.track);
+      } else {
+        clock.stop(candidate?.track);
+        scheduleIdleRelease(c);
+      }
       event('End', [c.id, { ...loadInfo(c), playedTime: currentPlayed(c) }]);
+    }
+
+    // Nothing took over after an End (e.g. end of the queue): release the idle output and
+    // the native mute after the same grace as a manual switch, unless playback resumes.
+    function scheduleIdleRelease(c) {
+      clearTimeout(switchIdleTimer);
+      switchIdleTimer = setTimeout(() => {
+        if (current !== c || c.owns || c.loading || claim || restoring) return;
+        void clock.close().catch(bridge.report);
+        void releaseNativeGate().catch(bridge.report);
+      }, 15000);
     }
 
     async function prepare(c, snap) {
@@ -1360,8 +1379,29 @@ plugin.onLoad(async () => {
         resources.retain([]); c.entry = null;
         trace('web-load-fallback', { reason: /^[a-z0-9-]+$/.test(error.message) ? error.message : 'load-error', resume });
         if (resume && c.intent === false) { reply(callback); stateEvent(c, args[1], 2); }
-        else bridge.call(resume ? 'audioplayer.play' : 'audioplayer.load', args, callback);
+        else {
+          // A fresh load starts at 0, so an offset here is a seek already acknowledged
+          // to the client during the Web load; carry it over to native.
+          const seekTo = !resume && c.offset > 0 ? c.offset : 0;
+          const loaded = seekTo ? bridge.wait('audioplayer.onLoad', a => String(a[0]) === c.id, 8000) : null;
+          const seekBefore = c.latestNativeSeek;
+          bridge.call(resume ? 'audioplayer.play' : 'audioplayer.load', args, callback);
+          if (loaded) void seekAfterFallback(c, loaded, seekTo, seekBefore);
+        }
       }
+    }
+
+    async function seekAfterFallback(c, loaded, target, seekBefore) {
+      try {
+        const [, info] = await loaded.promise;
+        // A newer Seek already went to native (possibly from the onLoad handler itself).
+        if (current !== c || c.owns || Number(info?.code) !== 0 || c.latestNativeSeek !== seekBefore) return;
+        const mark = token(c.id, 'seek');
+        bufferedRecoverySeeks.add(mark);
+        await requestEvent('seek', [c.id, mark, target], 'Seek',
+          a => String(a[0]) === c.id && String(a[1]) === mark);
+      } catch (error) { trace('fallback-seek-failed', { reason: error.message }); }
+      finally { loaded.dispose(); }
     }
 
     function handleLoad(args, callback, observedNative = false) {
