@@ -218,6 +218,8 @@
               error: null,
               bounded: false,
               signal: job.controller.signal,
+              // Byte position for a playback time (metadata only; used by Mac cache backfill).
+              byteAt: seconds => demuxer.seekPlan(seconds, expectedSize)?.byteOffset,
               notifyProgress: () => { for (const wake of progressWaiters) wake(); progressWaiters.clear(); },
               waitProgress: (ms = 30) => new Promise(resolve => {
                 const done = () => { clearTimeout(timer); progressWaiters.delete(done); resolve(); };
@@ -352,6 +354,7 @@
               done: false,
               error: null,
               bounded: false,
+              byteAt: seconds => demuxer.seekPlan(seconds, expectedSize)?.byteOffset,
               notifyProgress: () => { for (const wake of progressWaiters) wake(); progressWaiters.clear(); },
               waitProgress: (ms = 30) => new Promise(resolve => {
                 const done = () => { clearTimeout(timer); progressWaiters.delete(done); resolve(); };

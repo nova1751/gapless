@@ -148,6 +148,11 @@
           }
         } catch (error) { report(error); }
       }
+      if (msg?.method === 'call' && /^player\.(setCurrentPlay|setInfo|setCover|setLikeMark)$/.test(msg.command)) {
+        // NetEase's mini-player feed makes the native process rewrite the shared macOS
+        // Now Playing entry with its own (idle) state while Web Audio is the output.
+        try { if (bridge.handleNowPlaying?.(msg)) return; } catch (error) { report(error); }
+      }
       if (msg?.method === 'call' && /^audioplayer\./.test(msg.command)) {
         if (msg.command === 'audioplayer.enableAudioData') bridge.audioDataEnabled = Number(msg.params?.[0]) === 1;
         if (msg.command === 'audioplayer.load') {

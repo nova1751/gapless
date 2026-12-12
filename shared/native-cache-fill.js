@@ -2,21 +2,33 @@
 (() => {
   'use strict';
   class NativeCacheFill {
-    constructor({ cache, queue, snapshot, safe, trace }) {
+    constructor({ cache, queue, snapshot, safe, trace, eligible = null, budget = null, points = null,
+      canStart = null, nextEligible = null }) {
       Object.assign(this, { cache, queue, snapshot, safe, trace });
-      this.retired = []; this.states = new WeakMap(); this.job = null; this.after = 0; this.preferRetired = true;
+      // canStart(snapshot) gates only new jobs (e.g. a per-track start window);
+      // a running job is still governed by safe().
+      this.canStart = canStart || (() => true);
+      // nextEligible(entry) selects whether snapshot.next (the queued next track) may be filled.
+      this.nextEligible = nextEligible || (() => false);
+      // eligible(entry, owner?) selects which decoded entries may be backfilled;
+      // the default keeps the original native-source-only behaviour.
+      this.eligible = eligible || (entry => entry?.origin === 'native-source');
+      this.budget = budget || (stalls => Math.min(2000, 500 * 2 ** stalls));
+      // points(entry) returns ascending absolute { sample, offset } positions for native seeks.
+      this.points = points || (entry => entry?.stream?.seekPoints);
+      this.retired = []; this.states = new WeakMap(); this.job = null; this.after = 0;
     }
     state(entry) {
       if (!this.states.has(entry)) this.states.set(entry, { stalls: 0, retryAt: 0, complete: false });
       return this.states.get(entry);
     }
     remember(entry, account, quality) {
-      const points = entry?.stream?.seekPoints;
-      if (entry?.origin !== 'native-source' || !Array.isArray(points) || !points.length || points.length > 65536) return;
+      const points = this.points(entry);
+      if (!this.eligible(entry) || !Array.isArray(points) || !points.length || points.length > 65536) return;
       const state = this.state(entry); if (state.complete) return;
       const key = String(entry.source.songId) + ':' + entry.hash;
       this.retired = this.retired.filter(item => item.key !== key);
-      this.retired.push({ key, source: { ...entry.source, _gpAccount: account },
+      this.retired.push({ key, source: { ...entry.source, songId: entry.source.songId ?? entry.id, _gpAccount: account },
         points: points.map(point => ({ sample: point.sample, offset: point.offset })), rate: entry.spec.rate,
         account, quality, generation: this.cache.generation, expires: performance.now() + 600000, state: { ...state } });
       while (this.retired.length > 2) this.retired.shift();
@@ -42,20 +54,32 @@
       const foreground = s.owner, entry = s.entry;
       this.retired = this.retired.filter(item => !item.state.complete && item.generation === this.cache.generation
         && item.expires > performance.now() && item.account === s.account && item.quality === s.quality
-        && !(String(item.source.songId) === String(entry.source.songId) && item.source.md5 === entry.source.md5));
+        && !(String(item.source.songId) === String(entry.source.songId ?? entry.id) && item.source.md5 === entry.source.md5));
       if (this.job || performance.now() < this.after || this.queue.running || this.queue.queue.length) return;
-      const eligible = owner => !owner.state.complete && owner.state.stalls < 6 && performance.now() >= owner.state.retryAt;
-      const current = { source: { ...entry.source, _gpAccount: s.account }, points: entry.stream.seekPoints,
-        rate: entry.spec.rate, state: this.state(entry) };
-      const retired = this.retired.find(eligible);
-      const owner = retired && (this.preferRetired || !eligible(current)) ? retired : eligible(current) ? current : retired;
+      if (!this.canStart(s)) return;
+      const live = (target, allowed) => {
+        const points = allowed ? this.points(target) : null;
+        return { entry: target, source: { ...target.source, songId: target.source.songId ?? target.id, _gpAccount: s.account },
+          points: Array.isArray(points) && points.length ? points : null, rate: target.spec.rate, state: this.state(target) };
+      };
+      const current = live(entry, this.eligible(entry, foreground));
+      const nextEntry = s.next && s.next !== entry ? s.next : null;
+      const next = nextEntry ? live(nextEntry, this.nextEligible(nextEntry)) : null;
+      const eligible = owner => !!owner && (!owner.entry || !!owner.points)
+        && !owner.state.complete && owner.state.stalls < 6 && performance.now() >= owner.state.retryAt;
+      // Playback first, then the gapless successor, then tracks already heard.
+      const owner = [current, next, ...this.retired].find(eligible);
       if (!owner) return;
-      this.preferRetired = owner === current;
+      const kind = owner === current ? 'current' : owner === next ? 'next' : 'retired';
       const job = this.job = { controller: new AbortController(), owner };
       const signal = job.controller.signal, generation = this.cache.generation;
-      const valid = () => !signal.aborted && this.snapshot()?.owner === foreground && this.safe(this.snapshot())
-        && generation === this.cache.generation && (owner === current || this.retired.includes(owner));
-      const timer = setTimeout(() => { if (valid()) this.defer(owner); job.controller.abort(); }, 8000);
+      const valid = () => {
+        const now = this.snapshot();
+        return !signal.aborted && now?.owner === foreground && this.safe(now) && generation === this.cache.generation
+          && (owner === current || (owner === next && now.next === nextEntry) || this.retired.includes(owner));
+      };
+      const budgetMs = this.budget(owner.state.stalls);
+      const timer = setTimeout(() => { if (valid()) this.defer(owner); job.controller.abort(); }, Math.max(8000, budgetMs + 6000));
       void (async () => {
         try {
           const coverage = await this.cache.snapshotSource(owner.source, signal);
@@ -65,15 +89,15 @@
           if (!gap) return;
           const target = globalThis.GaplessCacheCoverage.seekBefore(gap[0], owner.points, owner.rate);
           const result = await this.queue.request({ source: owner.source, position: target, signal,
-            priority: globalThis.WindowsNativeCachePriority.fill, budgetMs: Math.min(2000, 500 * 2 ** owner.state.stalls) });
+            priority: globalThis.WindowsNativeCachePriority.fill, budgetMs });
           if (!valid()) return;
           const covered = value => value?.ranges.reduce((sum, [start, end]) => sum + end - start, 0) || 0;
           if (result?.complete || covered(result) > covered(coverage)) { owner.state.stalls = 0; owner.state.retryAt = 0; }
           else this.defer(owner);
           if (result?.complete) {
             owner.state.complete = true;
-            this.trace('native-cache-complete', { id: String(owner.source.songId), retired: owner !== current });
-          } else this.trace('native-cache-fill-progress', { id: String(owner.source.songId), retired: owner !== current,
+            this.trace('native-cache-complete', { id: String(owner.source.songId), target: kind });
+          } else this.trace('native-cache-fill-progress', { id: String(owner.source.songId), target: kind,
             beforeBytes: covered(coverage), afterBytes: covered(result), position: target });
         } catch (error) {
           if (valid() && !/^native-cache-(preempted|cleared|cancelled)$/.test(error.message)) this.defer(owner);

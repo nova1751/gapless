@@ -930,6 +930,30 @@ test('GaplessMacMediaSession routes seekto cleanly when canSeek is enabled in na
   assert.deepEqual(seekCalls, [{ id: '2670863319', value: 140 }]);
   assert.equal(playbackState, 'playing');
   assert.equal(positions.at(-1).position, 140);
+
+  // Native NowPlaying clobber repair: reassert republishes a distinct position (defeats
+  // Chromium de-dup) and re-asserts the playing state, but never during a pending seek.
+  const statesSeen = [];
+  const before = positions.length;
+  ms.media = new Proxy(ms.media, {
+    set(target, key, value) { if (key === 'playbackState') statesSeen.push(value); target[key] = value; return true; },
+  });
+  ms.reassert(true);
+  assert.equal(positions.length, before + 1);
+  assert.ok(Math.abs(positions.at(-1).position - 140) <= 0.0011 && positions.at(-1).position !== 140);
+  assert.deepEqual(statesSeen, ['paused', 'playing']);
+  ms.reassert(false);
+  assert.equal(positions.length, before + 2);
+  assert.notEqual(positions.at(-1).position, positions.at(-2).position);
+  snap = { ...snap, seekPending: true, seekTarget: 150, anchorPosition: 150 };
+  ms.reassert(true);
+  assert.equal(positions.length, before + 3);
+  assert.ok(Math.abs(positions.at(-1).position - 150) <= 0.0011);
+  // While the user is still scrubbing in Control Center, never overwrite the slider.
+  handlers.get('seekto')({ seekTime: 170, fastSeek: true });
+  const duringScrub = positions.length;
+  ms.reassert(true);
+  assert.equal(positions.length, duringScrub);
   ms.release();
 });
 
@@ -1041,11 +1065,16 @@ test('MacNativeCache rejects post-clear stat in hasComplete, rejects holey idx!,
   assert.equal(await cache.hasComplete(ref, source, new AbortController().signal), false);
   assert.equal(await cache.read(ref, source, new AbortController().signal, false), null);
 
-  // 3) Complete .idx! passes hasComplete and same-size replacement (lastModified change) rejects across ranges.
+  // 3) Complete .idx! passes hasComplete; harmless mtime bump on a still-complete file revalidates & remounts,
+  // while an invalidated/holey replacement still rejects across ranges.
   idxContent = JSON.stringify({ size: 16, zone: ['0 15'] });
   assert.equal(await cache.hasComplete(ref, source, new AbortController().signal), true);
   const opened = await cache.read(ref, source, new AbortController().signal, false);
   assert.ok(opened && opened.seekRange);
   lastMod = 2000;
+  const refreshed = await opened.seekRange(0, 16, new AbortController().signal);
+  assert.equal(refreshed.byteLength, 16);
+  lastMod = 3000;
+  idxContent = JSON.stringify({ size: 16, zone: ['0 7', '12 15'] });
   await assert.rejects(() => opened.seekRange(0, 16, new AbortController().signal), /native-only-cache-changed/);
 });

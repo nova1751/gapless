@@ -297,22 +297,49 @@
       }
       if (!path) return null;
       if (!this.mounts.has(path)) this.setMount(path, await this.wait(betterncm.fs.mountFile(path), signal));
-      const url = this.mounts.get(path), parsed = new URL(url);
+      let currentUrl = this.mounts.get(path);
+      const parsed = new URL(currentUrl);
       if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1') throw new Error('native-cache-mount');
       if (generation !== this.generation) throw new Error('cancelled');
       if (!full && source.audioFormat === 'flac' && globalThis.GaplessSeekRange) {
         const readRange = async (start, end, rangeSignal) => {
           if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
-          const before = await this.nativeFs('getProperties', [path], rangeSignal);
+          let before = await this.nativeFs('getProperties', [path], rangeSignal);
           if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
-          if (!before || before.type !== 'file' || Number(before.size) !== size
-            || before.lastModified !== initialStat.lastModified) {
+          if (!before || before.type !== 'file' || Number(before.size) !== size) {
             this.mounts.delete(path);
             throw new Error('native-only-cache-changed');
           }
+          if (before.lastModified !== initialStat.lastModified) {
+            // NetEase 3.1.12 frequently updates .uc! mtime when closing/pausing its
+            // native handle after takeover or next-track prefetch. Re-verify complete
+            // cache ownership & remount instead of forcing a native fallback.
+            const stillComplete = await this.hasComplete(ref, source, rangeSignal);
+            if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
+            if (!stillComplete) {
+              this.mounts.delete(path);
+              throw new Error('native-only-cache-changed');
+            }
+            this.mounts.delete(path);
+            const remounted = this.setMount(path, await this.wait(betterncm.fs.mountFile(path), rangeSignal));
+            if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
+            const parsedRemount = new URL(remounted);
+            if (parsedRemount.protocol !== 'http:' || parsedRemount.hostname !== '127.0.0.1') {
+              this.mounts.delete(path);
+              throw new Error('native-cache-mount');
+            }
+            currentUrl = remounted;
+            before = await this.nativeFs('getProperties', [path], rangeSignal);
+            if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
+            if (!before || before.type !== 'file' || Number(before.size) !== size) {
+              this.mounts.delete(path);
+              throw new Error('native-only-cache-changed');
+            }
+            initialStat = before;
+          }
           let bytes;
           try {
-            bytes = await globalThis.GaplessSeekRange.read(url, start, end, size, rangeSignal, true);
+            bytes = await globalThis.GaplessSeekRange.read(currentUrl, start, end, size, rangeSignal, true);
           } catch (error) {
             if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
             if (error instanceof TypeError) {
@@ -324,7 +351,7 @@
           const after = await this.nativeFs('getProperties', [path], rangeSignal);
           if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
           if (!after || after.type !== 'file' || Number(after.size) !== size
-            || after.lastModified !== initialStat.lastModified) {
+            || after.lastModified !== before.lastModified) {
             this.mounts.delete(path);
             throw new Error('native-only-cache-changed');
           }
@@ -339,7 +366,7 @@
             await this.verifyParts(source, parts, verifySignal);
           } };
       }
-      const response = await fetch(url, { signal });
+      const response = await fetch(currentUrl, { signal });
       const worker = globalThis.GaplessCacheWorker?.create(hash, size, signal);
       if (worker) return { kind: 'native-cache', response, worker: true,
         transform: bytes => worker.transform(bytes), dispose: () => worker.dispose(),

@@ -2,9 +2,11 @@
 (() => {
   'use strict';
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const PARK_IDLE_MS = 900, FILL_COMPLETE_POLL_MS = 500;
   class NativeSource {
-    constructor({ bridge, cache, valid, ensureGate, refresh, priority, trace }) {
-      Object.assign(this, { bridge, cache, valid, ensureGate, refresh, priority, trace });
+    constructor({ bridge, cache, valid, ensureGate, refresh, priority, trace, canPark = null }) {
+      Object.assign(this, { bridge, cache, valid, ensureGate, refresh, priority, trace, canPark });
+      this.parkTimer = null;
       this.queue = new globalThis.WindowsNativeCacheQueue(this);
       this.active = null; this.retired = new Set(); this.serial = 0; this.fault = null;
       this.prefix = Date.now().toString(36);
@@ -12,10 +14,36 @@
       this.recentStops = [];
       this.stats = { batches: 0, reads: 0, hits: 0, refreshes: 0, failures: 0 };
     }
+    owns(id) { return id != null && (id === this.active?.id || this.retired.has(id)); }
     observe(name, args) {
-      return name.startsWith('audioplayer.') && (args?.[0] === this.active?.id || this.retired.has(args?.[0]));
+      return name.startsWith('audioplayer.') && this.owns(args?.[0]);
     }
     cancel() { this.queue.clear(); }
+    park() {
+      // Native keeps the last loaded item as its own current item even after Stop,
+      // and answers macOS Control Center commands (seek/pause/play) on it, rewriting
+      // Now Playing (paused, old position) for whatever track Web is playing. Replace
+      // it with an empty item that never loads, so native has nothing to act on.
+      // Its events are retired like a cache job and never reach the host UI.
+      const id = 'gp_park_' + this.prefix + '_' + (++this.serial);
+      this.retired.add(id);
+      if (this.retired.size > 256) this.retired.delete(this.retired.values().next().value);
+      void this.bridge.raw('audioplayer.load', [id, { playId: id }], 1500).catch(() => {});
+    }
+    // Every native Load (job or park) rewrites macOS Now Playing as idle/paused,
+    // measured at 0.15-0.65 s of visible Control Center flicker each. Back-to-back
+    // jobs replace the stopped item anyway, so park once after the lane goes idle.
+    schedulePark() {
+      clearTimeout(this.parkTimer);
+      this.parkTimer = setTimeout(() => {
+        this.parkTimer = null;
+        if (this.active || this.queue.running || this.queue.queue.length) return;
+        // Never load an empty item over native's own playback after a restore.
+        if (this.canPark && !this.canPark()) return;
+        this.park();
+      }, PARK_IDLE_MS);
+    }
+    cancelPark() { clearTimeout(this.parkTimer); this.parkTimer = null; }
     resetFault() {
       // A failed Stop leaves the old native writer unconfirmed. A toggle must
       // not silently reopen that lane; only the recoverable clear timeout can
@@ -67,6 +95,8 @@
         if (performance.now() > deadline) throw new Error('native-only-cache-stop-timeout');
         await delay(10);
       }
+      // Keep the previous guarantee: no stopped job item survives a quiesce.
+      if (this.parkTimer) { this.cancelPark(); this.park(); }
     }
     async batch({ source, position, signal, budgetMs, wantRange = null }) {
       if (this.fault) throw new Error(this.fault);
@@ -76,6 +106,7 @@
       };
       const pending = promise => this.cache.wait(promise, signal);
       let waiter, loaded = false;
+      this.cancelPark();
       this.active = job;
       try {
         check(); await this.ensureGate(source); check();
@@ -95,7 +126,17 @@
         const sought = await pending(waiter.promise); check();
         if (Number(sought[2]) !== 0) throw new Error('native-only-cache-seek');
         const until = performance.now() + budgetMs;
-        while (performance.now() < until) { check(); await delay(20); }
+        let pollAt = performance.now() + FILL_COMPLETE_POLL_MS;
+        while (performance.now() < until) {
+          check(); await delay(20);
+          // A background fill (no wanted range) may run long so one Load covers
+          // the whole file; end it as soon as native has committed everything.
+          if (!wantRange && performance.now() >= pollAt) {
+            pollAt = performance.now() + FILL_COMPLETE_POLL_MS;
+            const progress = await pending(this.cache.snapshotSource(source, signal)).catch(() => null); check();
+            if (progress?.complete) break;
+          }
+        }
       } finally {
         waiter?.cancel();
         this.retired.add(job.id);
@@ -105,6 +146,7 @@
             this.recentStops = this.recentStops.filter(item => performance.now() - item.at < 2000);
             this.recentStops.push({ source: { songId: source.songId, md5: source.md5, level: source.level }, at: performance.now() });
             await this.bridge.raw('audioplayer.stop', [job.id], 1500);
+            this.schedulePark();
           }
         } catch (error) {
           this.fault = 'native-only-cache-stop-failed';

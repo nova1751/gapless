@@ -85,16 +85,20 @@
       });
       this.trace('system-media-acquired');
     }
-    requestTransport(action) {
+    requestTransport(action, source = 'media') {
       const s = this.snapshot(), now = performance.now();
       const group = ['play', 'pause', 'toggle'].includes(action) ? 'playback' : action;
-      // The native hotkey bridge and Chromium can receive the same system
-      // command. Keep this guard when a skip starts native Load.
-      if (this.lastTransport?.group === group && now - this.lastTransport.at < 80) return true;
+      // One Control Center command reaches both the native hotkey bridge and
+      // Chromium, measured 89-170 ms apart; 80 ms let a single Next skip twice.
+      // Merge the other channel's copy within 1 s, but keep two quick presses
+      // on the same channel (beyond 80 ms) as two commands.
+      const last = this.lastTransport;
+      if (last?.group === group
+        && (now - last.at < 80 || (last.source !== source && now - last.at < 1000))) return true;
       const isPlaybackControl = group === 'playback';
       const ready = isPlaybackControl ? (s?.transportReady ?? s?.controlsReady) !== false : s?.controlsReady !== false;
       if (!this.active || !s?.owns || !ready) return false;
-      this.lastTransport = { group, at: now };
+      this.lastTransport = { group, at: now, source };
       if (action === 'toggle') {
         const isPlaying = Boolean(s.playing || (s.canSeek !== false && s.seekPending && s.seekPlaying));
         action = isPlaying ? 'pause' : 'play';
@@ -184,9 +188,10 @@
         const instanceChanged = Boolean(this.instanceKey && this.instanceKey !== instanceKey);
         if (instanceChanged) this.coalescer?.cancel();
         if (!canSeek) {
+          const hadPendingSeek = Boolean(this.coalescer?.active || this.pendingSeek || this.seeking);
           this.coalescer?.cancel();
           this.coalescer?.clearGrace();
-          if (canSeekDropped) force = true;
+          if (canSeekDropped && hadPendingSeek) force = true;
         }
         this.instanceKey = instanceKey;
         const m = s.metadata;
@@ -280,6 +285,34 @@
         ) {
           this.publishPosition(optimisticPosition, s, effectivePlaying, force);
         }
+      } catch (error) { this.fail(error); }
+    }
+    reassert(includeState = false) {
+      // Repair the shared MPNowPlayingInfoCenter after the native player wrote its own
+      // entry. Chromium de-duplicates unchanged sessions, so a 1 ms alternating nudge
+      // forces it to push its full info dictionary (title, artwork, elapsed, rate) again.
+      if (!this.supported || this.failed || !this.active) return;
+      // Never fight an active Control Center drag. Queued and in-flight targets are
+      // republished via displayPosition, so a native write cannot snap back to 0:00.
+      if (this.coalescer?.scrub) return;
+      try {
+        const s = this.snapshot();
+        if (!s?.owns || !Number.isFinite(s.duration) || s.duration <= 0) return;
+        this.sync();
+        if (!this.active) return;
+        if (includeState && this.playing) {
+          this.media.playbackState = 'paused';
+          this.media.playbackState = 'playing';
+        }
+        const canSeek = s.canSeek !== false, instanceKey = s.instanceKey || s.id;
+        const anchor = Number.isFinite(s.anchorPosition) ? s.anchorPosition
+          : canSeek && Number.isFinite(s.seekTarget) ? s.seekTarget : s.position;
+        const base = canSeek && this.coalescer ? this.coalescer.displayPosition(instanceKey, anchor) : anchor;
+        if (!Number.isFinite(base)) return;
+        let nudge = this.nudge = this.nudge > 0 ? -0.001 : 0.001;
+        if (base + nudge < 0 || base + nudge > s.duration) nudge = this.nudge = -nudge;
+        this.publishPosition(base + nudge, s, this.playing, true);
+        this.trace('system-media-reassert', { state: includeState });
       } catch (error) { this.fail(error); }
     }
     fail(error) {
