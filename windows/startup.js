@@ -42,8 +42,10 @@
       if (typeof name !== 'string' || (!name.startsWith('audioplayer.') && name !== 'storage.onclearcache') || typeof handler !== 'function') return rawRegister.apply(this, arguments);
       registrations.set(name, handler);
       return rawRegister.call(this, name, function (...args) {
+        for (const listener of [...listeners]) {
+          try { listener(name, args); } catch (error) { bridge.report?.(error); }
+        }
         try {
-          for (const listener of listeners) listener(name, args);
           if (bridge.observe?.(name, args)) return;
         } catch (error) { bridge.report?.(error); }
         return handler.apply(this, args);

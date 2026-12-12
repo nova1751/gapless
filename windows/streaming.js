@@ -137,6 +137,7 @@
             entry.buffer.copyToChannel(planes[ch].subarray(0, frames), ch, entry.stream.decodedFrames);
           }
           entry.stream.decodedFrames = end;
+          entry.stream.notifyProgress?.();
           if (!published && end >= Math.min(entry.spec.frames, Math.ceil(entry.spec.rate * 0.75))) {
             published = true;
             job.publish?.(entry);

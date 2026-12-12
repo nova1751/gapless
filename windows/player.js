@@ -38,7 +38,7 @@ plugin.onLoad(async () => {
         sourceError: safe(detail.sourceError), position: detail.position };
     }
     if (events.length > 180) events.shift();
-    const health = /^(loaded|menu-mounted|bridge-unavailable|selector-unavailable|selector-connected|init-error|native-load|native-settings|web-load-fallback|stream-output-fallback|restore|restored|prepare-fallback|claim-timeout|boundary|claimed|scheduled|stream-fully-scheduled|stream-seek-wait|stream-seek-ready|stream-seek-cancel|load-timing|first-output-scheduled|host-stop-to-load|cache-cleared|native-preload-suppressed|native-cache-clear-result)$/.test(event);
+    const health = /^(loaded|menu-mounted|bridge-unavailable|selector-unavailable|selector-connected|init-error|native-load|native-settings|web-load-fallback|stream-output-fallback|restore|restored|prepare-fallback|claim-timeout|claim-stale-seek-ignored|boundary|claimed|scheduled|stream-fully-scheduled|stream-seek-wait|stream-seek-ready|stream-seek-cancel|load-timing|first-output-scheduled|host-stop-to-load|cache-cleared|native-preload-suppressed|native-cache-clear-result)$/.test(event);
     if (!gaplessWindowsBuild.diagnostics && !gaplessWindowsBuild.probe && !health) return;
     if (flush) return;
     flush = setTimeout(() => {
@@ -91,7 +91,7 @@ plugin.onLoad(async () => {
     const bufferedRecoverySeeks = new Set();
     let current, selected, claim, switchIn, restoring, handback, nativeGate;
     const gateKey = "gapless-windows-native-gain-v1";
-    let revision = 0, seekRevision = 0, serial = 0, customOutput = bridge.customOutput;
+    let revision = 0, seekRevision = 0, serial = 0, trackSeq = 0, customOutput = bridge.customOutput;
     let reportedSettings, hostStopAt;
     const getSnapshot = () => source.snapshot(native, current, enabled());
     diagnosticState = () => {
@@ -131,9 +131,13 @@ plugin.onLoad(async () => {
     const cacheQueue = cacheSession ? new globalThis.WindowsNativeCacheQueue(cacheSession) : null;
     const nativeBytes = cacheQueue ? new globalThis.WindowsNativeByteSource({ cache: nativeCache, queue: cacheQueue,
       valid: sourceLeaseValid, awaitReady: awaitCacheReady }) : null;
-    let fillJob = null, fillAfter = 0, preferRetiredFill = true;
+    const FILL_WINDOW_MS = 20000;
+    let fillJob = null, fillAfter = 0;
     // Metadata only: never retain an old AudioBuffer/PCM entry for disk fill.
     const retiredFills = [];
+    function markFillWindow(c) {
+      if (c && c.fillWindowAt == null) c.fillWindowAt = performance.now();
+    }
     function clearRetiredFills() { cancelFill(); retiredFills.length = 0; }
     function rememberFill(c) {
       const entry = c?.entry, points = entry?.stream?.seekPoints;
@@ -170,29 +174,38 @@ plugin.onLoad(async () => {
       if (!cacheQueue) return;
       if (!fillSafe(c)) { cancelFill(); return; }
       const entry = c.entry;
+      const nextCandidate = selected?.entry?.origin === 'native-source'
+        && Array.isArray(selected.entry.stream?.seekPoints) && selected.entry.stream.seekPoints.length
+        ? selected : null;
+      const nextEntry = nextCandidate?.entry || null;
       for (let i = retiredFills.length - 1; i >= 0; i--) {
         const item = retiredFills[i];
+        const sameAsCurrent = item.source.songId === entry.source.songId
+          && globalThis.GaplessAudioResources.fingerprint(item.source) === globalThis.GaplessAudioResources.fingerprint(entry.source);
+        const sameAsNext = nextEntry && item.source.songId === nextEntry.source.songId
+          && globalThis.GaplessAudioResources.fingerprint(item.source) === globalThis.GaplessAudioResources.fingerprint(nextEntry.source);
         if (item.cacheComplete || item.generation !== nativeCache.generation || item.expires < performance.now()
           || item.account !== c.environment?.account || item.quality !== c.environment?.quality
-          || (item.source.songId === entry.source.songId
-            && globalThis.GaplessAudioResources.fingerprint(item.source) === globalThis.GaplessAudioResources.fingerprint(entry.source)))
+          || sameAsCurrent || sameAsNext)
           retiredFills.splice(i, 1);
       }
       if (fillJob || performance.now() < fillAfter || cacheQueue.running || cacheQueue.queue.length) return;
-      const eligible = item => !item.cacheComplete && (item.cacheFillStalls || 0) < 6
+      // Only start new background fills during the start-of-track window;
+      // in-flight fills remain governed by fillSafe() without mid-job cutoff.
+      if (performance.now() - (c.fillWindowAt ?? -Infinity) >= FILL_WINDOW_MS) return;
+      const eligible = item => item && !item.cacheComplete && (item.cacheFillStalls || 0) < 6
         && performance.now() >= (item.cacheFillRetryAt || 0);
-      const retired = retiredFills.find(eligible);
-      const owner = retired && (preferRetiredFill || !eligible(c)) ? retired : eligible(c) ? c : retired;
+      const owner = eligible(c) ? c : eligible(nextCandidate) ? nextCandidate : retiredFills.find(eligible);
       if (!owner) return;
-      preferRetiredFill = owner === c;
-      const fillSource = owner === c ? entry.source : owner.source;
-      const points = owner === c ? entry.stream.seekPoints : owner.points;
-      const rate = owner === c ? entry.spec.rate : owner.rate;
+      const fillSource = owner === c ? entry.source : owner === nextCandidate ? nextEntry.source : owner.source;
+      const points = owner === c ? entry.stream.seekPoints : owner === nextCandidate ? nextEntry.stream.seekPoints : owner.points;
+      const rate = owner === c ? entry.spec.rate : owner === nextCandidate ? nextEntry.spec.rate : owner.rate;
       const job = fillJob = { controller: new AbortController(), c: owner };
       const signal = job.controller.signal;
       const generation = nativeCache.generation;
       const valid = () => !signal.aborted && fillSafe(c)
-        && generation === nativeCache.generation && (owner === c || retiredFills.includes(owner));
+        && generation === nativeCache.generation
+        && (owner === c || (owner === nextCandidate && selected === nextCandidate && selected.entry === nextEntry) || retiredFills.includes(owner));
       const timer = setTimeout(() => { if (valid()) deferFill(owner); job.controller.abort(); }, 8000);
       void (async () => {
         try {
@@ -266,7 +279,17 @@ plugin.onLoad(async () => {
         clearClaim();
         if (current?.owns && !current.loading) void recover(current, 'output-' + state);
       },
-      onEnded: track => { if (track === current && current.owns && !current.pendingStreamSeek) boundary(current); },
+      onEnded: track => {
+        if (track === current && current.owns) {
+          if (current.pendingStreamSeek) {
+            if (current.pendingStreamSeek.intendPlay) {
+              current.carriedSeekPlay = { pauseRevision: current.pauseRevision || 0 };
+            }
+            return;
+          }
+          boundary(current);
+        }
+      },
     });
 
     function visualSnapshot() {
@@ -360,38 +383,120 @@ plugin.onLoad(async () => {
       : c.nativePosition + (c.nativePlaying ? (performance.now() - c.progressAt) / 1000 : 0);
     const currentPlayed = c => c.nativeHeard + clock.heard(c);
     const stateEvent = (c, mark, value) => event('PlayState', [c.id, mark, value]);
-    let sliderInteracting = false, sliderReleaseUntil = 0;
+    const instanceKeyOf = c => c ? `${c.instanceId}:${c.id}` : '';
+    const clampTarget = (c, value) => {
+      const n = Number(value) || 0;
+      const max = Number.isFinite(c?.duration) && c.duration > 0.001 ? c.duration - 0.001 : Math.max(0, n);
+      return Math.max(0, Math.min(n, max));
+    };
+    const latestSeekTarget = c => {
+      if (!c) return null;
+      if (c.pendingStreamSeek?.seekRevision === seekRevision && Number.isFinite(c.pendingStreamSeek.target)) {
+        return c.pendingStreamSeek.target;
+      }
+      if (c.latestSeek?.seekRevision === seekRevision && Number.isFinite(c.latestSeek.target)) {
+        return c.latestSeek.target;
+      }
+      if (restoring === c && c.recoverySeeks?.length) {
+        const last = c.recoverySeeks[c.recoverySeeks.length - 1];
+        if (Number.isFinite(last?.position)) return last.position;
+      }
+      if (restoring === c && Number.isFinite(c.recoveryPosition)) {
+        return c.recoveryPosition;
+      }
+      return null;
+    };
+    const seekPlayIntent = c => !!(
+      c?.playing
+      || c?.pendingStreamSeek?.intendPlay
+      || (c?.carriedSeekPlay && c.carriedSeekPlay.pauseRevision === (c.pauseRevision || 0))
+      || c?.intent === true
+    );
+    let sliderInteracting = false, sliderReleaseUntil = 0, sliderInstanceKey = '', sliderDeferred = null, sliderDeferredTimer = null;
     const isProgressSlider = target => {
       const el = target?.nodeType === 1 ? target : target?.parentElement;
       return !!el?.closest?.('[aria-label="\u64ad\u653e\u8fdb\u5ea6\u8c03\u8282"]');
+    };
+    const cancelSliderDeferredTimer = () => {
+      if (sliderDeferredTimer) { clearTimeout(sliderDeferredTimer); sliderDeferredTimer = null; }
+    };
+    const clearSliderInteraction = () => {
+      sliderInteracting = false;
+      sliderReleaseUntil = 0;
+      sliderInstanceKey = '';
+      sliderDeferred = null;
+      cancelSliderDeferredTimer();
+    };
+    const sliderActiveFor = c => {
+      if (!c) return false;
+      const key = instanceKeyOf(c);
+      if (!key || sliderInstanceKey !== key) return false;
+      return sliderInteracting || performance.now() < sliderReleaseUntil;
+    };
+    const flushDeferredSliderProgress = expected => {
+      if (!expected || restoring || claim) return;
+      const c = current;
+      if (!c || instanceKeyOf(c) !== expected.instanceKey || seekRevision !== expected.seekRevision || sliderActiveFor(c)) return;
+      if (c.owns) {
+        progress(c, true);
+        if (!c.playing && !c.loading && !c.pendingStreamSeek) stateEvent(c, token(c.id, 'pause'), 2);
+      } else if (!c.loading && !c.pendingNativeSeeks.size) {
+        event('PlayProgress', [c.id, Number(currentPosition(c)).toFixed(3), '1.0000', true]);
+        if (!c.nativePlaying) stateEvent(c, token(c.id, 'pause'), 2);
+      }
+    };
+    const scheduleDeferredSliderFlush = () => {
+      cancelSliderDeferredTimer();
+      if (!sliderDeferred) return;
+      const delay = Math.max(10, Math.ceil(sliderReleaseUntil - performance.now()) + 10);
+      sliderDeferredTimer = setTimeout(() => {
+        sliderDeferredTimer = null;
+        const expected = sliderDeferred;
+        sliderDeferred = null;
+        flushDeferredSliderProgress(expected);
+      }, delay);
+    };
+    const deferSliderProgress = c => {
+      if (!c) return;
+      sliderDeferred = { instanceKey: instanceKeyOf(c), seekRevision };
+      if (!sliderInteracting && performance.now() < sliderReleaseUntil) scheduleDeferredSliderFlush();
     };
     const endSliderInteraction = () => {
       if (!sliderInteracting) return;
       sliderInteracting = false;
       sliderReleaseUntil = performance.now() + 250;
+      if (sliderDeferred) scheduleDeferredSliderFlush();
     };
     if (typeof window !== 'undefined') {
       window.addEventListener('pointerdown', e => {
-        if (isProgressSlider(e.target)) { sliderInteracting = true; sliderReleaseUntil = 0; }
+        if (isProgressSlider(e.target) && current) {
+          cancelSliderDeferredTimer();
+          sliderDeferred = null;
+          sliderInteracting = true;
+          sliderReleaseUntil = 0;
+          sliderInstanceKey = instanceKeyOf(current);
+        }
       }, { capture: true });
       window.addEventListener('pointerup', endSliderInteraction, { capture: true });
       window.addEventListener('pointercancel', endSliderInteraction, { capture: true });
       window.addEventListener('blur', endSliderInteraction);
     }
     let lastProgress = 0;
-    const sliderActive = () => !!(sliderInteracting || performance.now() < sliderReleaseUntil);
-    const progressSuppressed = c => !!(c.pendingStreamSeek || seekReplies.length || sliderActive());
+    const progressSuppressed = c => !!(c.pendingStreamSeek || seekReplies.length || sliderActiveFor(c));
     const progress = (c, force = false) => {
       if (current !== c || !c.owns || (!c.playing && !force)) return;
-      if (sliderActive()) return;
+      if (sliderActiveFor(c)) {
+        if (force) deferSliderProgress(c);
+        return;
+      }
       if (!force && progressSuppressed(c)) return;
       lastProgress = performance.now();
       event('PlayProgress', [c.id, Number(clock.position(c)).toFixed(3), '1.0000', force]);
     };
     const loadInfo = c => ({ activeCode: 0, code: 0, errorCode: 0, errorString: '', duration: c.duration });
     function makeTrack(id, info) {
-      return { id, info, duration: Number(info?.songDuration) / 1000, pendingNativeSeeks: new Set(), nativePlaying: false, nativePosition: 0, progressAt: performance.now(),
-        createdAt: performance.now(), prepareAttempts: 0, prepareAfter: 0, nativeReports: [], nativeHeard: 0, nativeAudioHeard: 0, nativeCarry: 0, nativeAudioCarry: 0, offset: 0, heard: 0, playing: false, owns: false };
+      return { id, instanceId: ++trackSeq, info, duration: Number(info?.songDuration) / 1000, pendingNativeSeeks: new Set(), nativePlaying: false, nativePosition: 0, progressAt: performance.now(),
+        createdAt: performance.now(), prepareAttempts: 0, prepareAfter: 0, pauseRevision: 0, nativeReports: [], nativeHeard: 0, nativeAudioHeard: 0, nativeCarry: 0, nativeAudioCarry: 0, offset: 0, heard: 0, playing: false, owns: false };
     }
     async function requestEvent(command, args, name, matches) {
       const waiter = bridge.wait('audioplayer.on' + name, matches);
@@ -428,9 +533,12 @@ plugin.onLoad(async () => {
       request.finished = true; c.pendingStreamSeek = null;
       if (!request.resume) completeSeek(c, request.callback, request.mark, request.target, true, request.seekRevision);
     }
-    async function seekWhenReady(c, callback, mark, target, resume = false) {
+    async function seekWhenReady(c, callback, mark, target, resume = false, initialIntendPlay = undefined, reqSeekRevision = seekRevision) {
+      const intendPlay = initialIntendPlay !== undefined ? !!initialIntendPlay : (resume ? c.intent !== false : seekPlayIntent(c));
       cancelPendingSeek(c);
-      const request = c.pendingStreamSeek = { callback, mark, target, seekRevision, finished: false, resume };
+      const request = c.pendingStreamSeek = {
+        callback, mark, target, seekRevision: reqSeekRevision, intendPlay, finished: false, resume,
+      };
       const began = performance.now(), entry = c.entry;
       startSeekRange(c, target);
       const valid = () => current === c && c.owns && enabled() && !restoring
@@ -446,30 +554,38 @@ plugin.onLoad(async () => {
           await (entry.stream.waitProgress ? entry.stream.waitProgress(30) : new Promise(resolve => setTimeout(resolve, 30)));
         }
         if (!valid() || entry.stream.error) throw new Error('cancelled');
+        const shouldPlay = resume ? c.intent !== false : !!request.intendPlay;
+        const wasPlaying = !!c.playing;
+        c.carriedSeekPlay = null;
         if (c.playing) clock.seek(c, target);
         else {
           clock.stop(c); c.offset = target;
-          if (c.intent === true) {
+          if (shouldPlay) {
             clock.start(c, clock.ctx.currentTime + 0.01, target);
+            markFillWindow(c);
             traceFirstOutput(c);
           }
         }
         c.pendingStreamSeek = null;
         request.finished = true;
         if (resume) {
-          if (c.playing && c.intent === true) { stateEvent(c, mark, 1); progress(c, true); }
-        } else completeSeek(c, callback, mark, target, false, request.seekRevision);
+          if (c.playing && c.intent !== false) { stateEvent(c, mark, 1); progress(c, true); }
+        } else {
+          if (!wasPlaying && c.playing) stateEvent(c, token(c.id, 'resume'), 1);
+          completeSeek(c, callback, mark, target, false, request.seekRevision);
+        }
         trace('stream-seek-ready', { id: source.trackId(c.info), target, waitMs: Math.round(performance.now() - began) });
       } catch (error) {
         if (!request.finished) {
           const recoverRequest = valid() && (!resume || c.intent === true);
+          const recoverPlay = resume ? c.intent !== false : !!request.intendPlay;
           request.finished = true;
           if (c.pendingStreamSeek === request) c.pendingStreamSeek = null;
           trace('stream-seek-cancel', { reason: error.message });
           if (recoverRequest) {
             try {
               await recover(c, resume ? 'resume-buffer-unavailable' : 'seek-buffer-unavailable',
-                c.intent ?? c.playing, target);
+                recoverPlay, target);
             } catch (failure) { trace('seek-recovery-failed', { reason: failure.message }); }
           }
           if (!resume) completeSeek(c, callback, mark, target,
@@ -492,10 +608,28 @@ plugin.onLoad(async () => {
       // The Windows SDK attaches a temporary Seek listener after the RPC resolves.
       setTimeout(() => {
         try {
-          const same = current === c && (c.owns || item.nativeResult && c.recoverySucceeded && !restoring);
-          const valid = !item.failed && same && seekRevision === item.seekRevision;
-          event('Seek', [c.id, item.mark, valid ? 0 : -1, same && !valid ? currentPosition(c) : item.target]);
-          if (valid) progress(c, true);
+          const isCurrent = current === c;
+          const restoringNow = isCurrent && restoring === c;
+          const same = isCurrent && (c.owns || (item.nativeResult && c.recoverySucceeded && !restoring));
+          const valid = !item.failed && same && !restoringNow && seekRevision === item.seekRevision;
+          const reportPos = restoringNow
+            ? (latestSeekTarget(c) ?? item.target)
+            : isCurrent && !valid
+              ? (latestSeekTarget(c) ?? currentPosition(c))
+              : item.target;
+          event('Seek', [c.id, item.mark, valid ? 0 : -1, reportPos]);
+          if (restoringNow) {
+            // Let recover() publish confirmed position and state after native settles.
+          } else if (valid && c.owns && !claim) {
+            progress(c, true);
+            if (!c.playing && !c.loading && !c.pendingStreamSeek) {
+              stateEvent(c, token(c.id, 'pause'), 2);
+            }
+          } else if (valid && !c.owns && item.nativeResult && c.recoverySucceeded && !c.pendingNativeSeeks.size) {
+            if (sliderActiveFor(c)) deferSliderProgress(c);
+            else event('PlayProgress', [c.id, Number(currentPosition(c)).toFixed(3), '1.0000', true]);
+            if (!c.nativePlaying) stateEvent(c, token(c.id, 'pause'), 2);
+          }
         } finally {
           seekReplies.shift();
           if (seekReplies.length) setTimeout(deliverSeek, 0);
@@ -607,6 +741,7 @@ plugin.onLoad(async () => {
       if (keepWarm) rememberRecent(current);
       else clearRecent();
       revision++;
+      seekRevision++;
       cancelPendingSeek(current);
       cancelCandidate();
       clearClaim();
@@ -616,8 +751,7 @@ plugin.onLoad(async () => {
       if (nativeGate && !keepWarm) void releaseNativeGate().catch(bridge.report);
       current = null;
       restoring = null;
-      sliderInteracting = false;
-      sliderReleaseUntil = 0;
+      clearSliderInteraction();
       if (!keepWarm) resources.retain([]);
       else switchIdleTimer = setTimeout(() => {
         if (current) return;
@@ -808,6 +942,7 @@ plugin.onLoad(async () => {
         c.owns = true;
         c.bridgeSide = 'tail';
         clock.start(c, clock.ctx.currentTime, c.offset);
+        markFillWindow(c);
         schedule(c, candidate);
         stateEvent(c, token(c.id, 'resume'), 1);
         progress(c, true);
@@ -971,7 +1106,7 @@ plugin.onLoad(async () => {
         const pending = handback; pending.cancelled = true; revision++;
         const existingSeek = c.pendingStreamSeek && !c.pendingStreamSeek.finished ? c.pendingStreamSeek : null;
         const incomingTarget = Number.isFinite(seekTarget) ? seekTarget : existingSeek?.target;
-        const incomingPlay = playIntent ?? (existingSeek ? (c.intent ?? c.playing) : undefined);
+        const incomingPlay = playIntent ?? (existingSeek ? existingSeek.intendPlay : undefined);
         const prev = c.pendingRecovery;
         c.pendingRecovery = {
           reason,
@@ -997,7 +1132,7 @@ plugin.onLoad(async () => {
       const pendingSeek = c.pendingStreamSeek && !c.pendingStreamSeek.finished ? c.pendingStreamSeek : null;
       const adoptPendingSeek = Boolean(pendingSeek && !pendingSeek.resume && !Number.isFinite(seekTarget));
       const effectiveSeekTarget = Number.isFinite(seekTarget) ? seekTarget : pendingSeek?.target;
-      const effectivePlayIntent = playIntent ?? (pendingSeek ? (c.intent ?? c.playing) : undefined);
+      const effectivePlayIntent = playIntent ?? (pendingSeek ? pendingSeek.intendPlay : undefined);
       c.firstOutputLoadAt = null;
       clearRetiredFills();
       cacheQueue?.clear();
@@ -1038,9 +1173,11 @@ plugin.onLoad(async () => {
           try { return clock.outputPosition(c); }
           catch { return currentPosition(c); }
         };
-        const position = Number.isFinite(effectiveSeekTarget) ? Math.max(0, Math.min(c.duration - 0.001, effectiveSeekTarget))
+        const position = Number.isFinite(effectiveSeekTarget) ? clampTarget(c, effectiveSeekTarget)
           : c.playing && clock.ctx?.state === 'running' ? safeOutputPos() : currentPosition(c);
-        desired = effectivePlayIntent ?? c.playing;
+        desired = effectivePlayIntent ?? (c.playing || (c.carriedSeekPlay?.pauseRevision === (c.pauseRevision || 0)));
+        c.carriedSeekPlay = null;
+        c.recoveryPosition = position;
         const heardBefore = currentPlayed(c);
         const audioHeardBefore = c.nativeAudioHeard + clock.heard(c);
         cancelCandidate();
@@ -1095,6 +1232,7 @@ plugin.onLoad(async () => {
             const landed = Number.isFinite(Number(result?.[3])) ? Number(result[3]) : seek.position;
             settledRecoverySeeks.push({ ...seek, position: landed });
             target = landed;
+            c.recoveryPosition = landed;
             continue;
           }
           const transport = c.queuedTransport;
@@ -1109,7 +1247,11 @@ plugin.onLoad(async () => {
         }
         if (!valid()) return;
         c.recoverySucceeded = true;
-        if (!play) stateEvent(c, token(c.id, 'pause'), 2);
+        c.nativePosition = target;
+        c.progressAt = performance.now();
+        if (sliderActiveFor(c)) deferSliderProgress(c);
+        else event('PlayProgress', [c.id, Number(target).toFixed(3), '1.0000', true]);
+        stateEvent(c, token(c.id, play ? 'resume' : 'pause'), play ? 1 : 2);
         c.bridgeSide = null;
         if (temporaryBridge && /^bridge-/.test(reason)) {
           c.handbackRequested = false;
@@ -1126,6 +1268,7 @@ plugin.onLoad(async () => {
       finally {
         const pending = c.recoverySeeks;
         c.recoverySeeks = [];
+        c.recoverySeekMark = null;
         if (restoring === c) restoring = null;
         for (const seek of settledRecoverySeeks) {
           completeSeek(c, seek.callback, seek.mark, seek.position, !c.recoverySucceeded, seek.seekRevision, true);
@@ -1166,17 +1309,22 @@ plugin.onLoad(async () => {
           c.nativeReports = [];
           c.pendingNativeSeeks.delete(args[1]);
           c.lastSeek = performance.now();
-          if (restoring === c && Number(args[2]) === 0) {
+          if (Number(args[2]) === 0) {
             c.nativePosition = Number(args[3]);
             c.progressAt = performance.now();
           }
         }
         return true;
       }
-      if (!c || String(args[0]) !== c.id) return false;
+      const playbackEvent = /^audioplayer\.(onPlayState|onPlayProgress|onEnd|onSeek|onBuffering)$/.test(name);
+      if (!c) return false;
+      if (String(args[0]) !== c.id) {
+        if (c.owns || restoring === c || claim) return playbackEvent || name === 'audioplayer.onLoad';
+        return !!(c.id && args[0] != null && playbackEvent);
+      }
       // The UI already accepted this instance at the boundary. A second Load
       // notification triggers the SDK's autoplay and overwrites a user's pause.
-      if (name === 'audioplayer.onLoad' && (restoring === c || c.internalLoad)) return true;
+      if (name === 'audioplayer.onLoad' && (restoring === c || c.internalLoad || c.owns)) return true;
       if (name === 'audioplayer.onPlayState') {
         c.nativePlaying = Number(args[2]) === 1;
         c.nativeReports = [];
@@ -1184,15 +1332,20 @@ plugin.onLoad(async () => {
           c.progressAt = performance.now();
           if (switchIn?.c !== c && !c.owns && !restoring) c.intent = true;
         }
+        if (restoring === c) return true;
         if (switchIn?.c === c && switchIn.pauseMark === args[1] && !c.nativePlaying) return true;
       }
-      if (name === 'audioplayer.onPlayProgress' && Number.isFinite(Number(args[1]))) {
-        c.nativePosition = Number(args[1]);
-        c.progressAt = performance.now();
-        if (c.nativePlaying) {
-          c.nativeReports.push({ position: c.nativePosition, at: c.progressAt });
-          if (c.nativeReports.length > 20) c.nativeReports.shift();
+      if (name === 'audioplayer.onPlayProgress') {
+        if (Number.isFinite(Number(args[1]))) {
+          c.nativePosition = Number(args[1]);
+          c.progressAt = performance.now();
+          if (c.nativePlaying) {
+            c.nativeReports.push({ position: c.nativePosition, at: c.progressAt });
+            if (c.nativeReports.length > 20) c.nativeReports.shift();
+          }
         }
+        if (c.owns || restoring === c || c.pendingNativeSeeks.size) return true;
+        if (sliderActiveFor(c)) { deferSliderProgress(c); return true; }
       }
       if (name === 'audioplayer.onSeek') {
         c.nativeReports = [];
@@ -1203,7 +1356,8 @@ plugin.onLoad(async () => {
           c.nativePosition = Number(args[3]);
           c.progressAt = performance.now();
         }
-        if (restoring === c && args[1] === c.recoverySeekMark) return true;
+        if (c.owns) return true;
+        if (restoring === c && (args[1] === c.recoverySeekMark || c.recoverySeeks[0]?.mark !== args[1])) return true;
       }
       if (name === 'audioplayer.onEnd') {
         if (restoring === c || c.owns || c.endSent) return true;
@@ -1211,7 +1365,8 @@ plugin.onLoad(async () => {
         c.endSent = true;
         cancelCandidate();
       }
-      return c.owns && ['audioplayer.onPlayProgress', 'audioplayer.onPlayState', 'audioplayer.onBuffering'].includes(name);
+      if (name === 'audioplayer.onBuffering' && (c.owns || restoring === c)) return true;
+      return c.owns && playbackEvent;
     };
 
     function allowsWeb(info, snap) {
@@ -1355,6 +1510,7 @@ plugin.onLoad(async () => {
           else event('Load', [c.id, loadInfo(c)]);
           if (current === c && c.owns && c.playing && !c.node && !c.pendingStreamSeek) {
             progress(c, true); clock.start(c, clock.ctx.currentTime + 0.01, c.offset);
+            markFillWindow(c);
             traceFirstOutput(c);
             trace('web-start', { id: source.trackId(c.info), offset: c.offset });
           }
@@ -1363,7 +1519,7 @@ plugin.onLoad(async () => {
           decodedRate: entry.buffer.sampleRate, contextRate: clock.ctx.sampleRate, resume,
           memoryHit, loadMs: Math.round(performance.now() - loadStarted) });
       } catch (error) {
-        if (bufferingSent) { bufferingSent = false; event('Buffering', [c.id, 0]); }
+        if (bufferingSent) { bufferingSent = false; if (current === c) event('Buffering', [c.id, 0]); }
         c.seekRangeController?.abort();
         if (!valid()) { reply(callback); return; }
         c.firstOutputLoadAt = null;
@@ -1429,11 +1585,20 @@ plugin.onLoad(async () => {
         c.claimed = true;
         c.claimAt = performance.now();
         c.bridgeSide = 'head';
+        if (incoming.cacheComplete) c.cacheComplete = true;
+        markFillWindow(c);
+        clearSliderInteraction();
+        seekRevision++;
         prepareVisualClock();
         visual.sync();
         trace('claimed', { id: source.trackId(info), delayMs: performance.now() - incoming.started });
         reply(callback);
-        queueMicrotask(() => { if (current === c) event('Load', [id, loadInfo(c)]); });
+        queueMicrotask(() => {
+          if (current === c) {
+            event('Load', [id, loadInfo(c)]);
+            progress(c, true);
+          }
+        });
         return true;
       }
       if (stoppedAt != null && !observedNative && !incoming && receivedAt - stoppedAt <= 10000)
@@ -1502,7 +1667,8 @@ plugin.onLoad(async () => {
             if (selected?.info && matchingBoundary(selected, getSnapshot()))
               warmNext = makeRef(source.sourceInfo(selected.info, selected.row), selected.snapshot);
           } catch { /* Invalid next-file metadata must not skip current Stop. */ }
-          revision++; seekRevision++; cancelPendingSeek(c); cancelCandidate(); visual.stop(); clock.stop(c);
+          revision++; seekRevision++; c.carriedSeekPlay = null; clearSliderInteraction();
+          cancelPendingSeek(c); cancelCandidate(); visual.stop(); clock.stop(c);
           resources.retain([makeRef(c.info, c.environment || getSnapshot()), warmNext]);
           c.offset = 0; c.heard = 0; c.nativeHeard = 0; c.nativeAudioHeard = 0;
           hostStopAt = stopAt;
@@ -1526,23 +1692,40 @@ plugin.onLoad(async () => {
       const loadingControl = c.loading && !id && /^audioplayer\.(play|pause|seek)$/.test(name);
       if (id !== c.id && !sourceControl && !loadingControl) return false;
       const play = name === 'audioplayer.play', pause = name === 'audioplayer.pause', seek = name === 'audioplayer.seek';
+      let reqSeekRev = seekRevision;
+      let seekTargetVal;
       if (play || pause || seek) {
         if (seek && claim?.previous === c) {
           // Ignore a delayed seek for the already-ended predecessor so it does not kill the audible successor.
-          completeSeek(c, callback, args[1], Number(args[2]) || 0, true);
+          trace('claim-stale-seek-ignored', { id: source.trackId(c.info) });
+          completeSeek(c, callback, args[1], clampTarget(c, args[2]), true);
           return true;
         }
         if (play || seek) resetFillRetry(c);
-        if (play) { c.replaying = !!c.stopped; c.stopped = false; hostStopAt = null; }
-        if (pause) c.firstOutputLoadAt = null;
+        if (play) {
+          c.replaying = !!c.stopped; c.stopped = false; hostStopAt = null;
+          if (c.pendingStreamSeek) c.pendingStreamSeek.intendPlay = true;
+        }
+        if (pause) {
+          c.firstOutputLoadAt = null;
+          c.pauseRevision = (c.pauseRevision || 0) + 1;
+          c.carriedSeekPlay = null;
+          if (c.pendingStreamSeek) c.pendingStreamSeek.intendPlay = false;
+          if (!sliderInteracting) sliderReleaseUntil = 0;
+        }
         if (claim?.previous === c) clearClaim();
         revision++;
-        if (seek) seekRevision++;
         if (!seek) c.intent = play;
-        else { c.lastSeek = performance.now(); sliderInteracting = false; sliderReleaseUntil = 0; }
+        else {
+          reqSeekRev = ++seekRevision;
+          seekTargetVal = clampTarget(c, args[2]);
+          c.latestSeek = { seekRevision: reqSeekRev, target: seekTargetVal };
+          c.lastSeek = performance.now();
+          clearSliderInteraction();
+        }
       }
       if (restoring === c && (play || pause || seek)) {
-        if (seek) c.recoverySeeks.push({ callback, mark: String(args[1]), position: Math.max(0, Number(args[2]) || 0), seekRevision });
+        if (seek) c.recoverySeeks.push({ callback, mark: String(args[1]), position: seekTargetVal, seekRevision: reqSeekRev });
         else {
           c.queuedTransport = { play };
           reply(callback);
@@ -1582,8 +1765,8 @@ plugin.onLoad(async () => {
       }
       if (c.loading && (play || pause || seek)) {
         if (seek) {
-          c.offset = Math.max(0, Math.min(Number(args[2]) || 0, c.duration - 0.001));
-          completeSeek(c, callback, args[1], c.offset);
+          c.offset = seekTargetVal;
+          completeSeek(c, callback, args[1], c.offset, false, reqSeekRev);
         } else {
           c.playing = play;
           c.ignoreAutoPlay = pause;
@@ -1629,6 +1812,7 @@ plugin.onLoad(async () => {
           }
           if (!c.playing && !c.pendingStreamSeek) {
             progress(c, true); clock.start(c, clock.ctx.currentTime);
+            markFillWindow(c);
             traceFirstOutput(c);
             trace('web-start', { id: source.trackId(c.info), offset: c.offset });
           }
@@ -1648,25 +1832,31 @@ plugin.onLoad(async () => {
           clock.stop(selected?.track);
           if (selected) selected.track = null;
           if (temporaryBridge) c.handbackRequested = true;
-          const wasPlaying = c.playing || Boolean(c.pendingStreamSeek && !c.pendingStreamSeek.finished && c.intent === true);
-          const target = Math.max(0, Math.min(Number(args[2]) || 0, c.duration - 0.001));
+          const intendPlay = seekPlayIntent(c);
+          const wasPlaying = !!c.playing;
+          const target = seekTargetVal;
+          c.carriedSeekPlay = null;
           c.prepareAfter = 0; c.prepareAttempts = 0;
           c.entry?.stream?.ensureController?.abort();
           cancelPendingSeek(c);
           if (c.entry?.stream && !c.entry.stream.done
             && globalThis.GaplessSeekRange.until(c.entry, Math.floor(target * c.entry.spec.rate)) < Math.min(c.entry.buffer.length, Math.ceil((target + seekBufferSeconds(c.entry, target)) * c.entry.spec.rate))) {
-            void seekWhenReady(c, callback, mark, target);
+            void seekWhenReady(c, callback, mark, target, false, intendPlay, reqSeekRev);
             return true;
           }
           // A new seek into an already filled sparse range still needs its
           // continuation; cancelling the previous request must not strand it.
           if (c.entry?.stream && !c.entry.stream.done && target * c.entry.spec.rate >= c.entry.stream.decodedFrames)
             startSeekRange(c, target);
-          if (wasPlaying) {
-            if (c.playing && c.node) clock.seek(c, target);
-            else clock.start(c, clock.ctx.currentTime + 0.01, target);
+          if (wasPlaying) clock.seek(c, target);
+          else if (intendPlay) {
+            clock.stop(c); c.offset = target;
+            clock.start(c, clock.ctx.currentTime + 0.01, target);
+            markFillWindow(c);
+            traceFirstOutput(c);
+            stateEvent(c, token(c.id, 'resume'), 1);
           } else { clock.stop(c); c.offset = target; }
-          completeSeek(c, callback, mark, target);
+          completeSeek(c, callback, mark, target, false, reqSeekRev);
         }
         return true;
       }
@@ -1798,6 +1988,7 @@ plugin.onLoad(async () => {
     // Supported FLAC starts from an initial PCM segment, not a whole-file decode.
     const publicStatus = {
       cacheStatus: () => ({ nativeSourceMode, clearing: cacheClearing, pendingClears: pendingCacheClears, filling: !!fillJob,
+        inFillWindow: current ? performance.now() - (current.fillWindowAt ?? -Infinity) < FILL_WINDOW_MS : false,
         fillStalls: current?.cacheFillStalls || 0, fillSuspended: (current?.cacheFillStalls || 0) >= 6,
         currentComplete: !!current?.cacheComplete, pendingPrevious: retiredFills.length, queue: cacheQueue?.status() || null,
         session: cacheSession ? { ...cacheSession.stats } : null }),
@@ -1828,7 +2019,7 @@ plugin.onLoad(async () => {
     };
     function applyEnabled(value) {
         if (!value) {
-          sliderInteracting = false; sliderReleaseUntil = 0;
+          clearSliderInteraction();
           clearRetiredFills(); cacheQueue?.clear();
           resources.songCache.clear();
           if (!(current?.owns && !current.loading)) cancelPendingSeek(current);
