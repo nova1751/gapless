@@ -38,7 +38,7 @@ plugin.onLoad(async () => {
         sourceError: safe(detail.sourceError), position: detail.position };
     }
     if (events.length > 180) events.shift();
-    const health = /^(loaded|menu-mounted|bridge-unavailable|selector-unavailable|selector-connected|init-error|native-load|native-settings|web-load-fallback|stream-output-fallback|restore|restored|prepare-fallback|claim-timeout|claim-stale-seek-ignored|boundary|claimed|scheduled|stream-fully-scheduled|stream-seek-wait|stream-seek-ready|stream-seek-cancel|load-timing|first-output-scheduled|host-stop-to-load|cache-cleared|native-preload-suppressed|native-cache-clear-result)$/.test(event);
+    const health = /^(loaded|menu-mounted|bridge-unavailable|selector-unavailable|selector-connected|init-error|native-load|native-settings|web-load-fallback|stream-output-fallback|restore|restored|prepare-fallback|claim-timeout|claim-stale-seek-ignored|boundary|claimed|scheduled|stream-fully-scheduled|stream-seek-wait|stream-seek-ready|stream-seek-cancel|seek-old-buffer-drained|underrun-buffering|underrun-limit|load-timing|first-output-scheduled|host-stop-to-load|cache-cleared|native-preload-suppressed|native-cache-clear-result|native-cache-hit|native-cache-complete|native-cache-complete-fallback)$/.test(event);
     if (!gaplessWindowsBuild.diagnostics && !gaplessWindowsBuild.probe && !health) return;
     if (flush) return;
     flush = setTimeout(() => {
@@ -131,124 +131,119 @@ plugin.onLoad(async () => {
     const cacheQueue = cacheSession ? new globalThis.WindowsNativeCacheQueue(cacheSession) : null;
     const nativeBytes = cacheQueue ? new globalThis.WindowsNativeByteSource({ cache: nativeCache, queue: cacheQueue,
       valid: sourceLeaseValid, awaitReady: awaitCacheReady }) : null;
+    const CACHE_BACKFILL = true, CACHE_BACKFILL_HEARD_SECONDS = 30, CACHE_BACKFILL_BUDGET_MS = 8000;
     const FILL_WINDOW_MS = 20000;
-    let fillJob = null, fillAfter = 0;
-    // Metadata only: never retain an old AudioBuffer/PCM entry for disk fill.
-    const retiredFills = [];
+    const UNDERRUN_LIMIT = 3, UNDERRUN_WINDOW_MS = 30000, SEEK_BUFFERING_GRACE_MS = 300;
     function markFillWindow(c) {
       if (c && c.fillWindowAt == null) c.fillWindowAt = performance.now();
     }
-    function clearRetiredFills() { cancelFill(); retiredFills.length = 0; }
-    function rememberFill(c) {
-      const entry = c?.entry, points = entry?.stream?.seekPoints;
-      if (!nativeSourceMode || c?.cacheComplete || entry?.origin !== 'native-source'
-        || !Array.isArray(points) || !points.length || points.length > 65536 || !c.environment) return;
-      const key = source.trackId(c.info) + ':' + globalThis.GaplessAudioResources.fingerprint(entry.source);
-      const previous = retiredFills.findIndex(item => item.key === key);
-      if (previous >= 0) retiredFills.splice(previous, 1);
-      retiredFills.push({ key, info: { songId: source.trackId(c.info) },
-        source: { ...entry.source }, points: points.map(p => ({ sample: p.sample, offset: p.offset })),
-        rate: entry.spec.rate, account: c.environment.account, quality: c.environment.quality,
-        generation: nativeCache.generation, expires: performance.now() + 10 * 60 * 1000,
-        cacheFillStalls: c.cacheFillStalls || 0, cacheFillRetryAt: c.cacheFillRetryAt || 0 });
-      while (retiredFills.length > 2) retiredFills.shift();
-    }
-    function cancelFill() { fillJob?.controller.abort(); }
-    function resetFillRetry(c) {
-      if (c) { c.cacheFillStalls = 0; c.cacheFillRetryAt = 0; }
-    }
-    function deferFill(c) {
-      c.cacheFillStalls = Math.min(6, (c.cacheFillStalls || 0) + 1);
-      c.cacheFillRetryAt = performance.now() + Math.min(30000, 1000 * 2 ** (c.cacheFillStalls - 1));
-      trace('native-cache-fill-wait', { attempts: c.cacheFillStalls, suspended: c.cacheFillStalls >= 6 });
-    }
-    function fillSafe(c) {
-      const position = clock.position(c), entry = c.entry;
-      return current === c && sourceLeaseValid() && c.playing && !c.loading && !c.pendingStreamSeek && !c.claimed
-        && entry?.origin === 'native-source' && Array.isArray(entry.stream?.seekPoints)
-        && globalThis.GaplessSeekRange.until(entry, Math.floor(position * entry.spec.rate))
-          >= Math.min(entry.buffer.length, Math.ceil((position + 6) * entry.spec.rate))
-        && (c.duration - position > 15 || !!selected?.entry);
-    }
-    function maybeFill(c) {
-      if (!cacheQueue) return;
-      if (!fillSafe(c)) { cancelFill(); return; }
-      const entry = c.entry;
-      const nextCandidate = selected?.entry?.origin === 'native-source'
-        && Array.isArray(selected.entry.stream?.seekPoints) && selected.entry.stream.seekPoints.length
-        ? selected : null;
-      const nextEntry = nextCandidate?.entry || null;
-      for (let i = retiredFills.length - 1; i >= 0; i--) {
-        const item = retiredFills[i];
-        const sameAsCurrent = item.source.songId === entry.source.songId
-          && globalThis.GaplessAudioResources.fingerprint(item.source) === globalThis.GaplessAudioResources.fingerprint(entry.source);
-        const sameAsNext = nextEntry && item.source.songId === nextEntry.source.songId
-          && globalThis.GaplessAudioResources.fingerprint(item.source) === globalThis.GaplessAudioResources.fingerprint(nextEntry.source);
-        if (item.cacheComplete || item.generation !== nativeCache.generation || item.expires < performance.now()
-          || item.account !== c.environment?.account || item.quality !== c.environment?.quality
-          || sameAsCurrent || sameAsNext)
-          retiredFills.splice(i, 1);
+    const backfillPoints = entry => {
+      const stream = entry?.stream;
+      if (Array.isArray(stream?.seekPoints) && stream.seekPoints.length) return stream.seekPoints;
+      if (typeof stream?.byteAt !== 'function') return null;
+      if (stream.backfillPoints !== undefined) return stream.backfillPoints;
+      const rate = entry.spec?.rate, size = Number(entry.source?.size ?? entry.source?.fileSize), duration = Number(entry.duration);
+      const points = [];
+      if (Number.isSafeInteger(rate) && rate > 0 && Number.isSafeInteger(size) && size > 0 && duration > 1) {
+        const pad = 8192 + Math.round(size * 0.005);
+        for (let t = 1; t < duration; t++) {
+          const at = stream.byteAt(t);
+          if (!Number.isSafeInteger(at) || at < 0) { points.length = 0; break; }
+          const offset = Math.min(size - 1, at + pad), sample = Math.round(t * rate), last = points[points.length - 1];
+          if (!last || (offset > last.offset && sample > last.sample)) points.push({ sample, offset });
+        }
       }
-      if (fillJob || performance.now() < fillAfter || cacheQueue.running || cacheQueue.queue.length) return;
-      // Only start new background fills during the start-of-track window;
-      // in-flight fills remain governed by fillSafe() without mid-job cutoff.
-      if (performance.now() - (c.fillWindowAt ?? -Infinity) >= FILL_WINDOW_MS) return;
-      const eligible = item => item && !item.cacheComplete && (item.cacheFillStalls || 0) < 6
-        && performance.now() >= (item.cacheFillRetryAt || 0);
-      const owner = eligible(c) ? c : eligible(nextCandidate) ? nextCandidate : retiredFills.find(eligible);
-      if (!owner) return;
-      const fillSource = owner === c ? entry.source : owner === nextCandidate ? nextEntry.source : owner.source;
-      const points = owner === c ? entry.stream.seekPoints : owner === nextCandidate ? nextEntry.stream.seekPoints : owner.points;
-      const rate = owner === c ? entry.spec.rate : owner === nextCandidate ? nextEntry.spec.rate : owner.rate;
-      const job = fillJob = { controller: new AbortController(), c: owner };
-      const signal = job.controller.signal;
-      const generation = nativeCache.generation;
-      const valid = () => !signal.aborted && fillSafe(c)
-        && generation === nativeCache.generation
-        && (owner === c || (owner === nextCandidate && selected === nextCandidate && selected.entry === nextEntry) || retiredFills.includes(owner));
-      const timer = setTimeout(() => { if (valid()) deferFill(owner); job.controller.abort(); }, 8000);
-      void (async () => {
-        try {
-          const coverage = await nativeCache.snapshotSource(fillSource, signal);
-          if (!valid()) return;
-          if (coverage.complete) { owner.cacheComplete = true; return; }
-          const gap = globalThis.GaplessCacheCoverage.missing(coverage)[0];
-          const target = (owner.cacheFillStalls || 0) >= 1
-            ? globalThis.GaplessCacheCoverage.seekIntoGap(gap[0], points, rate)
-            : globalThis.GaplessCacheCoverage.seekBefore(gap[0], points, rate);
-          const result = await cacheQueue.request({ source: fillSource, position: target, signal,
-            priority: globalThis.WindowsNativeCachePriority.fill,
-            budgetMs: Math.min(2000, 500 * 2 ** (owner.cacheFillStalls || 0)) });
-          if (!valid()) return;
-          if (result?.complete) { resetFillRetry(owner); owner.cacheComplete = true; trace('native-cache-complete', { id: source.trackId(owner.info) }); }
-          else {
-            const covered = snapshot => snapshot?.ranges.reduce((sum, [start, end]) => sum + end - start, 0) || 0;
-            if (covered(result) > covered(coverage)) resetFillRetry(owner);
-            else deferFill(owner);
-          }
-        } catch (error) {
-          if (valid() && !/^native-cache-(preempted|cleared|cancelled)$/.test(error.message)) deferFill(owner);
-        } finally { clearTimeout(timer); if (fillJob === job) fillJob = null; fillAfter = Math.max(fillAfter, performance.now() + 500); }
-      })();
+      return (stream.backfillPoints = points.length ? points : null);
+    };
+    const backfillEligible = (entry, owner) => {
+      if (!CACHE_BACKFILL || !nativeSourceMode || !entry || entry.source?.localKey) return false;
+      if (entry.origin !== 'network' && entry.origin !== 'native-source') return false;
+      if (!/^[a-f0-9]{32}$/i.test(globalThis.GaplessAudioResources.fingerprint(entry.source) || '') || !backfillPoints(entry)) return false;
+      if (!owner) return true;
+      if (owner.entry !== entry) return false;
+      if (entry.origin === 'native-source') return true;
+      return currentPlayed(owner) >= Math.min(CACHE_BACKFILL_HEARD_SECONDS, (owner.duration || 0) * 0.5);
+    };
+    const nativeFill = cacheQueue && globalThis.GaplessNativeCacheFill ? new globalThis.GaplessNativeCacheFill({
+      cache: nativeCache,
+      queue: cacheQueue,
+      trace,
+      points: backfillPoints,
+      snapshot: () => {
+        const c = current;
+        if (!c) return null;
+        return {
+          owner: c,
+          entry: c.entry,
+          account: c.environment?.account,
+          quality: c.environment?.quality,
+          position: c.owns ? clock.position(c) : 0,
+          next: selected?.entry || null,
+        };
+      },
+      // Playing track: only native-source gaps. A heard network (MP3) track is
+      // remembered at its end and filled in the next track's start window instead
+      // of mid-track.
+      eligible: (entry, owner) => owner ? entry?.origin === 'native-source' && backfillEligible(entry, owner)
+        : backfillEligible(entry),
+      nextEligible: entry => entry?.origin === 'native-source' && backfillEligible(entry),
+      canStart: snap => performance.now() - (snap.owner?.fillWindowAt ?? -Infinity) < FILL_WINDOW_MS,
+      budget: stalls => Math.min(10000, Math.round(CACHE_BACKFILL_BUDGET_MS * 1.25 ** stalls)),
+      safe: snap => {
+        const c = snap?.owner, entry = snap?.entry, p = snap?.position;
+        return !!(current === c && sourceLeaseValid() && c.playing && !c.loading && !c.pendingStreamSeek && !c.claimed
+          && !sliderActiveFor(c) && entry
+          && (!entry.stream || entry.stream.done
+            || globalThis.GaplessSeekRange.until(entry, Math.floor(p * entry.spec.rate))
+              >= Math.min(entry.buffer.length, Math.ceil((p + 6) * entry.spec.rate)))
+          && (c.duration - p > 15 || !!selected?.entry));
+      },
+    }) : null;
+    function clearRetiredFills() { nativeFill?.clear(); }
+    function rememberFill(c) {
+      if (nativeFill && c?.entry && c.environment && backfillEligible(c.entry, c)) {
+        nativeFill.remember(c.entry, c.environment.account, c.environment.quality);
+      }
     }
+    function cancelFill() { nativeFill?.cancel(); }
+    function resetFillRetry(c) { if (c?.entry) nativeFill?.retry(c.entry); }
+    function maybeFill() { nativeFill?.maybe(); }
 
     const resources = new globalThis.GaplessStreamingResources({
       trace,
       getPosition: entry => (current?.owns && current.entry === entry ? clock.position(current) : null),
       readCache: async (ref, info, signal, full) => {
-        if (!nativeBytes) return nativeCache.read(ref, info, signal, full);
-        if (full) throw new Error('native-only-cache-index-required');
-        try { return await nativeBytes.open(info, signal, () => source.trackId(info) === source.trackId(current?.info)
-          ? (current?.loading || current?.entry?.stream?.priorityTarget != null ? 100 : 60) : 30); }
-        catch (error) {
-          // The shared cache deadline is a timeout, not a cancel; keep it native.
-          if (signal.reason === 'cache-timeout') throw new Error('native-only-cache-read-timeout');
-          if (signal.aborted || /^native-cache-(preempted|cleared|cancelled)$/.test(error.message)) throw new Error('cancelled');
-          // Do not silently start a second Web download after native acquisition.
-          // Keep timeout reasons so the shared layer can retry them later.
-          throw new Error(/-timeout$/.test(error.message)
-            ? error.message.replace(/^(native-only-|native-)?/, 'native-only-') : 'native-only-cache-provider');
+        const canNativeIndex = nativeSourceMode && !full && !!nativeBytes && !!current?.owns && !restoring
+          && info.audioFormat === 'flac' && /^[a-f0-9]{32}$/i.test(globalThis.GaplessAudioResources.fingerprint(info) || '');
+        try {
+          const complete = await nativeCache.read(ref, info, signal, full);
+          if (complete) return complete;
+        } catch (error) {
+          // The shared 8 s deadline can expire during this complete-cache probe; for a
+          // native-eligible FLAC that is a timeout, so do not let it unlock a CDN download.
+          if (canNativeIndex && signal?.reason === 'cache-timeout') throw new Error('native-only-cache-read-timeout');
+          if (signal?.aborted || error?.message === 'cancelled' || !canNativeIndex) throw error;
+          trace('native-cache-complete-fallback', { id: ref.id, reason: error?.message || String(error) });
         }
+        if (!nativeBytes) return null;
+        if (canNativeIndex) {
+          try {
+            return await nativeBytes.open(info, signal, () => source.trackId(info) === source.trackId(current?.info)
+              ? (current?.loading || current?.entry?.stream?.priorityTarget != null ? 100 : 60) : 30);
+          } catch (error) {
+            // The shared cache deadline is a timeout, not a cancel; keep it native.
+            if (signal.reason === 'cache-timeout') throw new Error('native-only-cache-read-timeout');
+            if (signal.aborted || /^native-cache-(preempted|cleared|cancelled)$/.test(error.message)) throw new Error('cancelled');
+            // Do not silently start a second Web download after native acquisition.
+            // Keep timeout reasons so the shared layer can retry them later.
+            throw new Error(/-timeout$/.test(error.message)
+              ? error.message.replace(/^(native-only-|native-)?/, 'native-only-') : 'native-only-cache-provider');
+          }
+        }
+        if (nativeSourceMode && full && current?.owns && info.audioFormat === 'flac') {
+          throw new Error('native-only-cache-index-required');
+        }
+        return null;
       }, exactSize: true, indexedReadAheadSeconds: 16, openLocal: source.openLocal, openLocalInput: source.openLocalInput,
       resolve: async () => { throw new Error('native-only-source'); }, acceptRate: () => true,
     });
@@ -258,13 +253,31 @@ plugin.onLoad(async () => {
       try {
         const full = source.sourceInfo(info, snap.currentRow), ref = makeRef(full, snap);
         const prepared = preparedPairs.get(resources.requestKey(ref));
-        return full.audioFormat === 'flac' || /\.flac$/i.test(full.path || '')
+        return full.audioFormat === 'flac' || full.audioFormat === 'mp3'
+          || /\.(?:flac|mp3)$/i.test(full.path || '')
           || (sameEnvironment(prepared, snap) && prepared.queue === snap.queue && !!resources.lookup(ref, full));
       } catch {
         // Still run handleLoad's old-owner teardown before forwarding native
         // Load when a local file disappears or its version cannot be read.
         return false;
       }
+    }
+    function bufferUnderrun(c) {
+      if (!c.playing || !c.entry?.stream || c.entry.stream.done || c.entry.stream.error) return false;
+      const now = performance.now();
+      c.underrunAt = (c.underrunAt || []).filter(at => now - at < UNDERRUN_WINDOW_MS);
+      if (c.underrunAt.length >= UNDERRUN_LIMIT) {
+        trace('underrun-limit', { id: source.trackId(c.info), count: c.underrunAt.length });
+        return false;
+      }
+      c.underrunAt.push(now);
+      const at = clock.position(c);
+      c.carriedSeekPlay = { pauseRevision: c.pauseRevision || 0 };
+      clock.stop(c);
+      c.offset = at;
+      trace('underrun-buffering', { id: source.trackId(c.info), position: at });
+      void seekWhenReady(c, null, token(c.id, 'underrun'), at, true, true, seekRevision);
+      return true;
     }
     const clock = new globalThis.GaplessStreamingClock({
       resources, trace, scheduleAheadSeconds: 10,
@@ -277,7 +290,36 @@ plugin.onLoad(async () => {
           return;
         }
         clearClaim();
-        if (current?.owns && !current.loading) void recover(current, 'output-' + state);
+        const c = current;
+        if (
+          state === 'stream-failed'
+          && c?.owns
+          && c === failedTrack
+          && !c.loading
+          && !c.entry?.stream?.error
+          && c.pendingStreamSeek
+          && !c.pendingStreamSeek.finished
+        ) {
+          // The old pre-seek playback buffer drained while an uncached seek is preparing
+          // its target range. Silence the drained node without aborting the active seek.
+          if (c.pendingStreamSeek.intendPlay) {
+            c.carriedSeekPlay = { pauseRevision: c.pauseRevision || 0 };
+          }
+          clock.stop(c);
+          trace('seek-old-buffer-drained', { id: source.trackId(c.info), target: c.pendingStreamSeek.target });
+          return;
+        }
+        if (
+          state === 'stream-failed'
+          && c?.owns
+          && c === failedTrack
+          && c.entry
+          && !c.loading
+          && !c.entry.stream?.error
+          && !c.pendingStreamSeek
+          && bufferUnderrun(c)
+        ) return;
+        if (c?.owns && !c.loading) void recover(c, 'output-' + state);
       },
       onEnded: track => {
         if (track === current && current.owns) {
@@ -544,6 +586,12 @@ plugin.onLoad(async () => {
       const valid = () => current === c && c.owns && enabled() && !restoring
         && c.entry === entry && c.pendingStreamSeek === request;
       const required = () => Math.min(entry.buffer.length, Math.ceil((target + seekBufferSeconds(entry, target)) * entry.spec.rate));
+      let seekBufferingSent = false;
+      const bufferingTimer = setTimeout(() => {
+        if (!valid()) return;
+        seekBufferingSent = true;
+        event('Buffering', [c.id, 1]);
+      }, SEEK_BUFFERING_GRACE_MS);
       trace('stream-seek-wait', { id: source.trackId(c.info), target });
       try {
         while (!entry.stream.done && globalThis.GaplessSeekRange.until(entry, Math.floor(target * entry.spec.rate)) < required()) {
@@ -577,7 +625,7 @@ plugin.onLoad(async () => {
         trace('stream-seek-ready', { id: source.trackId(c.info), target, waitMs: Math.round(performance.now() - began) });
       } catch (error) {
         if (!request.finished) {
-          const recoverRequest = valid() && (!resume || c.intent === true);
+          const recoverRequest = valid() && (!resume || c.intent !== false);
           const recoverPlay = resume ? c.intent !== false : !!request.intendPlay;
           request.finished = true;
           if (c.pendingStreamSeek === request) c.pendingStreamSeek = null;
@@ -590,6 +638,12 @@ plugin.onLoad(async () => {
           }
           if (!resume) completeSeek(c, callback, mark, target,
             !recoverRequest || !c.recoverySucceeded, request.seekRevision, recoverRequest);
+        }
+      } finally {
+        clearTimeout(bufferingTimer);
+        if (seekBufferingSent) {
+          seekBufferingSent = false;
+          if (current === c) event('Buffering', [c.id, 0]);
         }
       }
     }
@@ -689,7 +743,7 @@ plugin.onLoad(async () => {
       }
     }
     function clearMemoryCache() {
-      clearRetiredFills(); if (current) current.cacheComplete = false;
+      clearRetiredFills();
       resetFillRetry(current);
       cacheQueue?.clear();
       const c = current;
@@ -821,6 +875,7 @@ plugin.onLoad(async () => {
           }
         }, 2200);
       } else {
+        rememberFill(c);
         clock.stop(candidate?.track);
         scheduleIdleRelease(c);
       }
@@ -1585,7 +1640,6 @@ plugin.onLoad(async () => {
         c.claimed = true;
         c.claimAt = performance.now();
         c.bridgeSide = 'head';
-        if (incoming.cacheComplete) c.cacheComplete = true;
         markFillWindow(c);
         clearSliderInteraction();
         seekRevision++;
@@ -1660,6 +1714,7 @@ plugin.onLoad(async () => {
           return false;
         }
         if (!restoring) {
+          rememberFill(c);
           // The host replays the current row with Stop -> Play and no new Load.
           // Keep its source identity and paused buffer until Play or another Load.
           let warmNext = null;
@@ -1987,10 +2042,10 @@ plugin.onLoad(async () => {
     bridge.flushStartup?.();
     // Supported FLAC starts from an initial PCM segment, not a whole-file decode.
     const publicStatus = {
-      cacheStatus: () => ({ nativeSourceMode, clearing: cacheClearing, pendingClears: pendingCacheClears, filling: !!fillJob,
+      cacheStatus: () => ({ nativeSourceMode, clearing: cacheClearing, pendingClears: pendingCacheClears,
+        ...(nativeFill?.status() || { filling: false, fillId: null, pendingPrevious: 0, retiredStalls: [] }),
         inFillWindow: current ? performance.now() - (current.fillWindowAt ?? -Infinity) < FILL_WINDOW_MS : false,
-        fillStalls: current?.cacheFillStalls || 0, fillSuspended: (current?.cacheFillStalls || 0) >= 6,
-        currentComplete: !!current?.cacheComplete, pendingPrevious: retiredFills.length, queue: cacheQueue?.status() || null,
+        queue: cacheQueue?.status() || null,
         session: cacheSession ? { ...cacheSession.stats } : null }),
       status: () => ({ version: gaplessWindowsBuild.version, available: true, nativeSourceMode, enabled: enabled(), savingConfig, owns: !!current?.owns, loading: !!current?.loading,
         lastFallback: lastFallback && { ...lastFallback },

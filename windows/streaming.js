@@ -108,7 +108,7 @@
       const started = performance.now();
       const expectedSize = source.localKey
         ? Number(input.response.headers.get('content-length'))
-        : Number(source.size);
+        : Number(source.size ?? source.fileSize);
       const demuxer = new mp3Mod.Mp3Demuxer(
         Number.isFinite(expectedSize) && expectedSize > 0 ? expectedSize : undefined,
       );

@@ -5,6 +5,7 @@
 (() => {
   'use strict';
   let instanceSerial = 0;
+  const FILL_COMPLETE_POLL_MS = 500;
   class NativeCacheSession {
     constructor({ bridge, valid, snapshot, trace = () => {} }) {
       this.bridge = bridge; this.valid = valid; this.snapshot = snapshot; this.trace = trace;
@@ -117,7 +118,21 @@
         this.bridge.call('audioplayer.seek', [job.id, mark, position]);
         const result = await this.pending(job, seek); this.check(job);
         if (Number(result[2]) !== 0) throw new Error('native-cache-seek-failed');
-        await this.delay(job, budgetMs);
+        if (!wantRange && budgetMs > FILL_COMPLETE_POLL_MS) {
+          // A background fill (no wanted range) may run long so one Load covers
+          // the whole file; end it as soon as native has committed everything.
+          const until = performance.now() + budgetMs;
+          while (performance.now() < until) {
+            const step = Math.min(FILL_COMPLETE_POLL_MS, Math.max(1, until - performance.now()));
+            await this.delay(job, step);
+            if (performance.now() >= until) break;
+            const progress = await this.pending(job, this.snapshot(source, signal)).catch(() => null);
+            this.check(job);
+            if (progress?.complete) break;
+          }
+        } else {
+          await this.delay(job, budgetMs);
+        }
         this.stop(job);
         // Stop was observed to commit .idx up to ~154 ms after dispatch. Check
         // at 50 ms first, then re-observe briefly if the desired range is not

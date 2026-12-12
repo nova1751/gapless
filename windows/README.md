@@ -1,6 +1,6 @@
-# Windows 无缝播放 0.4.36（源码）
+# Windows 无缝播放 0.4.36
 
-当前源码 **0.4.36** 包含全局审查修正（[实现与验证规划](../docs/WINDOWS_GLOBAL_REVIEW_0.4.36.md)）和 0.4.35 的精确帧边界缺口推进；均未在 Windows 打包／安装。已安装验证版 **0.4.34**，在网易云 x64 **3.1.44.205670** ＋ BetterNCM **1.3.4** 加载（包含 0.4.33 共用 Range 有界接收保护）。插件入口允许随客户端加载，音频接管需要现有原生桥及打包时核对的选曲模块匹配。网易云升级后若模块有变化，菜单显示原生播放状态。打包使用当前客户端归档。
+当前源码与已安装包均为 **0.4.36**，在网易云 x64 **3.1.45.205680** ＋ BetterNCM **1.3.4** 完成打包、安装、冷启动与运行文件哈希核对（包、活动插件及运行目录 `manifest.json` / `main.js` / `startup_script.js` 逐字节一致；日志确认 `loaded`、`selector-connected`、`menu-mounted`；本轮尚未完成主动播放/拖动/跨曲/MP3 回填实机听测）。插件入口允许随客户端加载，音频接管需要现有原生桥及打包时核对的选曲模块匹配。网易云升级后若模块有变化，菜单显示原生播放状态。打包使用当前客户端归档。
 
 隔离检查覆盖队列重建、改动后续曲目、实际下一首变化、重复队列项，以及缓存读取失败时原始 Load 的回退。实机验收范围和包哈希见[当前状态](../docs/CURRENT_STATUS.md)和[统一版本记录](../docs/versions.json)。
 
@@ -38,7 +38,7 @@
 
 0.4.34 修复长时运行或复播部分缓存曲目时曲中 `native-only-cache-range-timeout` 回退原生的两处根因：① `NativeByteSource` 增加 `updateSource()`，在 `loadOwned` / `claim` / `prepare` 收到网易云最新授权音源时同步刷新闭包内的 `musicurl`，避免复用超过有效期的旧签名 URL（并同步 Mac 0.3.20 的 `remaining < 250` 提前超时判断）；② `GaplessCacheCoverage.seekIntoGap()` 在 `seekBefore()` 落入已缓存边界且连续零进展时自动微调至缺口字节之后，强制触发原生拉数；③ 后台 `ensure()` 在仍有 ≥2 秒可播跑道时允许 1 次瞬态超时重试，不再在 5.8 秒余量时直接断流回退。
 
-0.4.36（源码）：原生取数超时保留为 `native-only-*-timeout` 并走退避，不再改走 CDN 或记成永久失败；Web 加载期间的 Seek 在回退原生后补发；曲终无后继或接认超时 15 秒后释放输出与原生静音；开关不再清除 Stop 故障。
+0.4.36：在全局审查修正基础上对标 Mac 0.3.24 能力：① 完整缓存快路径（`WindowsNativeCache.read()` 优先直读已完整落盘且无 `.idx` 空洞的 FLAC/MP3 `.uc` 缓存，含 `127.0.0.1` IPv4 优先与文件变更重挂校验）；② 开放标准/较高/极高（128/192/320k）在线与本地 MP3 走 Web Audio 无缝流式解码（WebCodecs `AudioDecoder`），并复用共享 `GaplessNativeCacheFill` 在曲首 20 秒窗口内按“当前曲 → 已预约下一首 → 听过的前曲（含听满 30 秒的在线 MP3）”顺序回填网易云原生磁盘缓存，后台长批次每 500 ms 检测完整即提前 Stop；③ 新增欠载原地重缓冲（30 秒内最多 3 次）、拖动期旧缓冲耗尽保护与 300 ms 缓冲提示宽限；④ 补齐实例绑定拖动防回弹、被顶掉 Seek 回报最新目标、暂停/恢复后状态同步、旧事件/恢复期事件桥隔离及接认后即时进度同步。已在 Windows 3.1.45.205680 完成打包、安装、冷启动与运行文件一致性核对，尚未做主动播放与听测验收。
 
 0.4.35（源码）修复缺口起点恰好等于 FLAC 索引点时 `seekIntoGap()` 仍返回原位置的问题；第二次零进展重试会向该帧内部推进。Windows 0.4.34 的安装证据保持不变。
 
@@ -48,7 +48,7 @@
 python windows/package.py --client "C:\Program Files\NetEase\CloudMusic\package\orpheus.ntpk"
 ```
 
-按当前源码打包的产物为 `dist/gapless-player-windows-0.4.36.plugin`。本轮未在 Windows 生成或安装该包；已安装证据仍属于 0.4.34。打包使用对应客户端归档。同 slug 活动目录只保留一个版本；旧包备份到目录之外，重启后核对 manifest、main、startup 及运行诊断版本。打包生成 ZIP 插件并内置 FLAC 解码库。
+按当前源码打包的产物为 `dist/gapless-player-windows-0.4.36.plugin`（SHA256：`E7B106B7CFE4FAA78A5B09860AD30E64F847F89EF6F6353A44612C9FDFACD284`）。打包使用对应客户端归档。同 slug 活动目录只保留一个版本；旧包备份到目录之外，重启后核对 manifest、main、startup 及运行诊断版本。打包生成 ZIP 插件并内置 FLAC 解码库与 MP3 解复用/WebCodecs 适配。
 
 默认原生数据源，`--native-source-trial` 为兼容别名；显式 `--web-source` 生成旧路径包，新歌不保证原生持久缓存。无需 LibEAPIRequest 作为本无缝插件依赖；其他插件依赖应按各自说明处理。
 

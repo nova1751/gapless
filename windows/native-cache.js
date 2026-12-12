@@ -174,11 +174,13 @@
       });
     }
     async read(ref, source, signal, full = false) {
+      const generation = this.generation;
       const hash = globalThis.GaplessAudioResources.fingerprint(source), bitrate = BITRATE[source.level];
-      const size = Number(source.size);
+      const size = Number(source.size ?? source.fileSize);
       if (!/^\d+$/.test(ref.id) || !hash || !bitrate || !Number.isSafeInteger(size) || size <= 0
         || !this.services()) return null;
       const record = await this.wait(this.storage.getTrackFromCacheFast({ trackId: ref.id, md5: hash, bitrate }), signal);
+      if (signal.aborted || generation !== this.generation) throw new Error('cancelled');
       if (Number(record?.cached) !== 100 || String(record.songId) !== ref.id
         || Number(record.bitrate) !== bitrate || String(record.md5).toLowerCase() !== hash) return null;
       const metadata = JSON.parse(record.playInfoStr || '{}');
@@ -186,36 +188,123 @@
         || String(metadata.md5).toLowerCase() !== hash || Number(metadata.size) !== size) return null;
       const settings = this.settings() || {};
       const roots = this.candidateRoots(settings);
+      const fs = globalThis.betterncm_native?.fs;
+      const statFile = p => {
+        if (typeof fs?.getProperties !== 'function') return null;
+        try { return fs.getProperties(p); } catch { return null; }
+      };
       const name = `${ref.id}-${bitrate}-${hash}.uc`;
-      let path;
+      let path, initialStat = null;
       for (const root of roots) {
+        if (signal.aborted || generation !== this.generation) throw new Error('cancelled');
         const candidate = root + '\\' + name;
-        if (await this.fileExists(candidate, signal)) { this.preferredRoot = root; path = candidate; break; }
+        if (!await this.fileExists(candidate, signal)) continue;
+        const props = statFile(candidate);
+        if (props && (props.type !== 'file' || Number(props.size) !== size)) continue;
+        // A full-length .uc can coexist with an .idx that still has holes;
+        // when an index exists, only committed complete coverage proves zero holes.
+        const indexPath = candidate.slice(0, -3) + '.idx';
+        if (await this.fileExists(indexPath, signal)) {
+          const coverage = await this.snapshotSource({ ...source, songId: ref.id, size }, signal);
+          if (signal.aborted || generation !== this.generation) throw new Error('cancelled');
+          if (!coverage?.complete || coverage.path !== candidate) continue;
+        }
+        this.preferredRoot = root; path = candidate; initialStat = props; break;
       }
       if (!path) return null;
       if (!this.mounts.has(path)) {
-        const url = await this.wait(betterncm.fs.mountFile(path), signal);
+        const mounted = await this.wait(betterncm.fs.mountFile(path), signal);
+        if (signal.aborted || generation !== this.generation) throw new Error('cancelled');
         if (this.mounts.size >= 64) this.mounts.delete(this.mounts.keys().next().value);
-        this.mounts.set(path, url);
+        this.mounts.set(path, mounted);
       }
-      const url = new URL(this.mounts.get(path));
+      let currentUrl = this.mounts.get(path);
+      const url = new URL(currentUrl);
       if (url.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(url.hostname)) throw new Error('cache-mount');
-      const indexed = !full && source.audioFormat === 'flac';
-      const response = await fetch(url.href, { signal, redirect: 'error',
-        ...(indexed ? { headers: { Range: `bytes=0-${Math.min(size, 32768) - 1}` } } : {}) });
-      const partial = indexed && response.status === 206;
-      if (!response.ok) { this.mounts.delete(path); throw new Error('cache-read'); }
-      const seekRange = (start, end, rangeSignal) => globalThis.GaplessSeekRange.read(url.href, start, end, size, rangeSignal, true);
       const verifyParts = (parts, verifySignal) => this.verifyParts(source, parts, verifySignal);
+      if (!full && source.audioFormat === 'flac' && globalThis.GaplessSeekRange) {
+        const readRange = async (start, end, rangeSignal) => {
+          if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
+          let before = statFile(path);
+          if (before && (before.type !== 'file' || Number(before.size) !== size)) {
+            this.mounts.delete(path);
+            throw new Error('native-only-cache-changed');
+          }
+          if (before && initialStat && before.lastModified !== initialStat.lastModified) {
+            const coverage = await this.snapshotSource({ ...source, songId: ref.id, size }, rangeSignal);
+            if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
+            if (!coverage?.complete || coverage.path !== path) {
+              this.mounts.delete(path);
+              throw new Error('native-only-cache-changed');
+            }
+            this.mounts.delete(path);
+            const remounted = await this.wait(betterncm.fs.mountFile(path), rangeSignal);
+            if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
+            const parsedRemount = new URL(remounted);
+            if (parsedRemount.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(parsedRemount.hostname)) {
+              this.mounts.delete(path);
+              throw new Error('cache-mount');
+            }
+            this.mounts.set(path, remounted);
+            currentUrl = remounted;
+            before = statFile(path);
+            if (before && (before.type !== 'file' || Number(before.size) !== size)) {
+              this.mounts.delete(path);
+              throw new Error('native-only-cache-changed');
+            }
+            initialStat = before;
+          }
+          let bytes;
+          try {
+            bytes = await globalThis.GaplessSeekRange.read(currentUrl, start, end, size, rangeSignal, true);
+          } catch (error) {
+            if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
+            if (error instanceof TypeError) {
+              this.mounts.delete(path);
+              throw new Error('native-only-cache-read-unavailable');
+            }
+            throw error;
+          }
+          const after = statFile(path);
+          if (rangeSignal?.aborted || generation !== this.generation) throw new Error('cancelled');
+          if (before && (!after || after.type !== 'file' || Number(after.size) !== size
+            || after.lastModified !== before.lastModified)) {
+            this.mounts.delete(path);
+            throw new Error('native-only-cache-changed');
+          }
+          return bytes;
+        };
+        const end = Math.min(size, 32768), head = await readRange(0, end, signal);
+        return { kind: 'native-cache', partial: true, seekRange: readRange, verifyParts,
+          response: new Response(head, { status: 206, headers: {
+            'content-range': `bytes 0-${end - 1}/${size}`, 'content-length': String(end) } }) };
+      }
+      let response;
+      if (url.hostname === 'localhost') {
+        const ipv4 = new URL(currentUrl); ipv4.hostname = '127.0.0.1';
+        try {
+          response = await fetch(ipv4.href, { signal, redirect: 'error' });
+          if (!response.ok) {
+            await response.body?.cancel();
+            response = await fetch(currentUrl, { signal, redirect: 'error' });
+          }
+        } catch (error) {
+          if (signal.aborted || error?.name !== 'TypeError') throw error;
+          response = await fetch(currentUrl, { signal, redirect: 'error' });
+        }
+      } else {
+        response = await fetch(currentUrl, { signal, redirect: 'error' });
+      }
+      if (!response.ok) { this.mounts.delete(path); throw new Error('cache-read'); }
       const worker = globalThis.GaplessCacheWorker?.create(hash, size, signal);
-      if (worker) return { kind: 'native-cache', response, partial, seekRange, verifyParts, worker: true,
+      if (worker) return { kind: 'native-cache', response, partial: false, verifyParts, worker: true,
         transform: bytes => worker.transform(bytes), dispose: () => worker.dispose(),
         validate: async total => {
           await worker.validate(total);
           this.trace('native-cache-hit', { id: ref.id, level: source.level, bytes: total, md5Verified: true, worker: true });
         } };
       const crypto = this.crypto, digest = crypto.algo.MD5.create();
-      return { kind: 'native-cache', response, partial, seekRange, verifyParts,
+      return { kind: 'native-cache', response, partial: false, verifyParts,
         transform(bytes) {
           const words = new Array(Math.ceil(bytes.length / 4)).fill(0);
           for (let i = 0; i < bytes.length; i++) {

@@ -87,7 +87,9 @@
           if (coverage?.complete) { owner.state.complete = true; return; }
           const gap = coverage ? globalThis.GaplessCacheCoverage.missing(coverage)[0] : [0, owner.source.size];
           if (!gap) return;
-          const target = globalThis.GaplessCacheCoverage.seekBefore(gap[0], owner.points, owner.rate);
+          const target = owner.state.stalls >= 1 && globalThis.GaplessCacheCoverage.seekIntoGap
+            ? globalThis.GaplessCacheCoverage.seekIntoGap(gap[0], owner.points, owner.rate)
+            : globalThis.GaplessCacheCoverage.seekBefore(gap[0], owner.points, owner.rate);
           const result = await this.queue.request({ source: owner.source, position: target, signal,
             priority: globalThis.WindowsNativeCachePriority.fill, budgetMs });
           if (!valid()) return;
