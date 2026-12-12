@@ -7,6 +7,7 @@
       this.cancelSeek = cancelSeek; this.onSeekStart = onSeekStart; this.onSeekIdle = onSeekIdle;
       this.supported = !!(this.media?.setActionHandler && this.media.setPositionState && globalThis.MediaMetadata);
       this.active = false; this.failed = false; this.generation = 0; this.positionAt = -Infinity;
+      this.publishedPosition = null; this.publishedDuration = null; this.publishedPlaying = null;
       this.actions = ['play', 'pause', 'previoustrack', 'nexttrack', 'seekto'];
       this.coalescer = globalThis.GaplessMediaSeekCoalescer && new globalThis.GaplessMediaSeekCoalescer({
         onCommit: async (id, value, instanceKey, _generation, requestId) => {
@@ -28,14 +29,33 @@
         onTrace: (event, detail) => this.trace(event, detail),
       });
     }
-    publishPosition(position) {
+    publishPosition(position, snapshot = null, effectivePlaying = this.playing, force = false) {
       if (!this.supported || this.failed || !this.active) return;
-      const s = this.snapshot();
+      const s = snapshot || this.snapshot();
       if (!s?.owns || !Number.isFinite(s.duration) || s.duration <= 0) return;
+      const clamped = Math.max(0, Math.min(s.duration, position));
+      const now = performance.now();
+      const playingFlag = Boolean(effectivePlaying);
+      if (
+        !force &&
+        this.positionAt !== -Infinity &&
+        now - this.positionAt < 50 &&
+        this.publishedDuration === s.duration &&
+        this.publishedPlaying === playingFlag &&
+        this.revision === s.revision &&
+        Number.isFinite(this.publishedPosition) &&
+        Math.abs(clamped - this.publishedPosition) < 0.02
+      ) {
+        return;
+      }
       try {
         this.media.setPositionState({ duration: s.duration, playbackRate: 1,
-          position: Math.max(0, Math.min(s.duration, position)) });
-        this.positionAt = performance.now(); this.revision = s.revision;
+          position: clamped });
+        this.positionAt = now;
+        this.publishedPosition = clamped;
+        this.publishedDuration = s.duration;
+        this.publishedPlaying = playingFlag;
+        this.revision = s.revision;
       } catch (error) { this.fail(error); }
     }
     acquire() {
@@ -51,10 +71,15 @@
       this.url = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
       this.audio = new Audio(this.url); this.audio.loop = true; this.active = true; this.generation++;
       this.key = ''; this.playing = null; this.revision = -1; this.positionAt = -Infinity;
+      this.publishedPosition = null; this.publishedDuration = null; this.publishedPlaying = null;
       this.instanceKey = null; this.lastCanSeek = true;
       this.coalescer?.cancel();
       for (const action of this.actions) this.media.setActionHandler(action, detail => {
-        this.trace('system-media-action', { action, fastSeek: action === 'seekto' ? Boolean(detail?.fastSeek) : undefined });
+        this.trace('system-media-action', {
+          action,
+          fastSeek: action === 'seekto' ? Boolean(detail?.fastSeek) : undefined,
+          seekTime: action === 'seekto' && Number.isFinite(detail?.seekTime) ? Number(detail.seekTime.toFixed(3)) : undefined,
+        });
         if (action === 'seekto') this.requestSeek(detail?.seekTime, Boolean(detail?.fastSeek));
         else this.requestTransport(action);
       });
@@ -205,11 +230,45 @@
             ? this.coalescer.displayPosition(instanceKey, basePosition)
             : basePosition;
         const seeking = canSeek && (coalescing || !!this.pendingSeek || !!this.seeking || !!s.seekPending);
-        if (seeking && Number.isFinite(optimisticPosition) && (force || this.positionAt === -Infinity)) {
-          this.publishPosition(optimisticPosition);
-        } else if (!seeking && (force || s.revision !== this.revision || this.positionAt === -Infinity
-          || (effectivePlaying && performance.now() - this.positionAt >= 1000))) {
-          this.publishPosition(optimisticPosition);
+        const durationChanged =
+          Number.isFinite(s.duration) && s.duration > 0 && this.publishedDuration !== s.duration;
+        const now = performance.now();
+        const expectedPosition =
+          this.positionAt !== -Infinity && Number.isFinite(this.publishedPosition)
+            ? this.publishedPosition +
+              (this.publishedPlaying ? Math.max(0, now - this.positionAt) / 1000 : 0)
+            : null;
+        // Avoid periodic 1s setPositionState heartbeats during steady playback: macOS 26
+        // Control Center resets active slider clicks/drags on incoming MPNowPlayingInfoCenter
+        // position updates. Rely on playbackRate: 1 extrapolation and republish only on
+        // state/revision/duration changes or real clock drift (>= 0.5 s) while the clock is advancing.
+        const clockRunning = s.clockRunning !== undefined ? Boolean(s.clockRunning) : effectivePlaying;
+        const positionChanged =
+          Number.isFinite(optimisticPosition) &&
+          Number.isFinite(this.publishedPosition) &&
+          Math.abs(optimisticPosition - this.publishedPosition) >= 0.02;
+        const drifted =
+          effectivePlaying &&
+          clockRunning &&
+          positionChanged &&
+          anchorPosition === null &&
+          expectedPosition !== null &&
+          Math.abs(optimisticPosition - expectedPosition) >= 0.5;
+        if (
+          seeking &&
+          Number.isFinite(optimisticPosition) &&
+          (force || this.positionAt === -Infinity || durationChanged)
+        ) {
+          this.publishPosition(optimisticPosition, s, effectivePlaying, false);
+        } else if (
+          !seeking &&
+          (force ||
+            s.revision !== this.revision ||
+            this.positionAt === -Infinity ||
+            durationChanged ||
+            drifted)
+        ) {
+          this.publishPosition(optimisticPosition, s, effectivePlaying, force);
         }
       } catch (error) { this.fail(error); }
     }
@@ -222,6 +281,7 @@
     release() {
       if (!this.active && !this.audio && !this.url) return;
       this.active = false; this.generation++; this.instanceKey = null;
+      this.positionAt = -Infinity; this.publishedPosition = null; this.publishedDuration = null; this.publishedPlaying = null;
       this.coalescer?.cancel(); this.pendingSeek = null; this.lastSeek = null; this.ready = null;
       if (this.audio) {
         try { this.audio.pause(); this.audio.removeAttribute('src'); this.audio.load(); } catch { /* Element is being discarded. */ }

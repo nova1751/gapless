@@ -506,3 +506,148 @@ test('GaplessCacheCoverage.seekIntoGap advances past exact SEEKTABLE frame bound
     [[500, 700]],
   );
 });
+
+test('GaplessMacMediaSession avoids 1s setPositionState heartbeats during steady playback and republishes on drift or state change', () => {
+  let now = 1000;
+  const positions = [];
+  const handlers = new Map();
+  const fakeMedia = {
+    playbackState: 'none',
+    metadata: null,
+    setActionHandler(action, fn) {
+      if (fn) handlers.set(action, fn);
+      else handlers.delete(action);
+    },
+    setPositionState(state) {
+      positions.push(state ? { ...state } : undefined);
+    },
+  };
+  const fakeAudio = {
+    loop: false,
+    play: () => Promise.resolve(),
+    pause() {},
+    removeAttribute() {},
+    load() {},
+  };
+  const ctx = loadModule('shared/media-seek-coalescer.js', {
+    navigator: { mediaSession: fakeMedia },
+    MediaMetadata: class MediaMetadata {
+      constructor(init) { Object.assign(this, init); }
+    },
+    Audio: class Audio {
+      constructor() { return fakeAudio; }
+    },
+    URL: {
+      createObjectURL: () => 'blob:carrier',
+      revokeObjectURL() {},
+    },
+    Blob: globalThis.Blob,
+    performance: { now: () => now },
+  });
+  vm.runInContext(
+    fs.readFileSync(path.join(root, 'mac/media-session.js'), 'utf8'),
+    ctx,
+    { filename: 'mac/media-session.js' },
+  );
+
+  let state = {
+    owns: true,
+    canSeek: true,
+    controlsReady: true,
+    canAcquire: true,
+    instanceKey: '1:1:100',
+    id: '100',
+    playing: true,
+    duration: 200,
+    position: 10,
+    revision: 1,
+    metadata: { songName: 'Track', artistName: 'Artist', albumName: 'Album', url: '' },
+  };
+  const session = new ctx.GaplessMacMediaSession({
+    snapshot: () => state,
+    seek: async () => true,
+    cancelSeek: () => {},
+    transport: () => {},
+    trace: () => {},
+  });
+
+  // Initial acquire + publish at t=1000ms (pos 10s).
+  session.sync(false);
+  assert.equal(positions.length, 1);
+  assert.equal(positions[0].position, 10);
+
+  // Steady playback across 3.5 seconds: hardware clock matches playbackRate: 1 -> zero extra publishes.
+  for (let step = 1; step <= 7; step++) {
+    now += 500;
+    state = { ...state, position: 10 + step * 0.5 };
+    session.sync(false);
+  }
+  assert.equal(positions.length, 1);
+
+  // Simulated sleep/wake drift (>= 0.5s off extrapolated position) triggers immediate republish.
+  now += 500;
+  state = { ...state, position: state.position + 1.2 };
+  session.sync(false);
+  assert.equal(positions.length, 2);
+  assert.ok(Math.abs(positions[1].position - state.position) < 0.001);
+
+  // Revision bump with a small (<0.5s) position change republishes via revision (not drift).
+  now += 100;
+  const smallTarget = state.position + 0.15;
+  state = { ...state, position: smallTarget, revision: 2 };
+  session.sync(false);
+  assert.equal(positions.length, 3);
+  assert.ok(Math.abs(positions[2].position - smallTarget) < 0.001);
+
+  // Fixed anchorPosition (e.g. restoreNative recovery) must not spam drift publishes every 500ms.
+  state = { ...state, anchorPosition: 50, revision: 3 };
+  session.sync(true);
+  assert.equal(positions.length, 4);
+  assert.equal(positions[3].position, 50);
+  // Stationary position during async resume / end-of-track must not spam drift publishes every 600ms.
+  for (let step = 0; step < 4; step++) {
+    now += 600;
+    session.sync(false);
+  }
+  assert.equal(positions.length, 4);
+
+  // Forced completion write right after (<50ms) a fresh publish is never dropped by dedup.
+  now += 100;
+  state = { ...state, anchorPosition: null, position: 50, revision: 4 };
+  session.sync(false);
+  assert.equal(positions.length, 5);
+  now += 20;
+  session.sync(true);
+  assert.equal(positions.length, 6);
+
+  // Stationary / non-advancing clock (clockRunning=false) suppresses drift publishes even if position shifts slightly.
+  state = { ...state, clockRunning: false, position: 50.05 };
+  for (let step = 0; step < 3; step++) {
+    now += 600;
+    session.sync(false);
+  }
+  assert.equal(positions.length, 6);
+  state = { ...state, clockRunning: true };
+
+  // Pause and resume each republish immediately.
+  now += 200;
+  state = { ...state, playing: false, position: 50.2, revision: 5 };
+  session.sync(false);
+  assert.equal(positions.length, 7);
+  assert.equal(fakeMedia.playbackState, 'paused');
+
+  now += 200;
+  state = { ...state, playing: true, position: 50.2, revision: 6 };
+  session.sync(false);
+  assert.equal(positions.length, 8);
+  assert.equal(fakeMedia.playbackState, 'playing');
+
+  // Duration change republishes immediately even without revision bump.
+  now += 200;
+  state = { ...state, duration: 205, position: 50.4 };
+  session.sync(false);
+  assert.equal(positions.length, 9);
+  assert.equal(positions[8].duration, 205);
+
+  session.release();
+});

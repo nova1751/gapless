@@ -493,7 +493,11 @@ plugin.onLoad(() => {
         ? c.recoveryPosition
         : (latestPendingSeek ? latestPendingSeek.target : null),
       id: c.id, playing: S.phase === 'restoring' ? !!c.recoveryPlaying : S.phase === 'pausing' ? !!c.takeoverPlaying
-        : c.owns ? effectiveOwnedPlaying(c) : S.nativePlaying, duration: c.duration,
+        : c.owns ? effectiveOwnedPlaying(c) : S.nativePlaying,
+      clockRunning: c.owns
+        ? Boolean(S.phase === 'owned' && c.playing && c.node)
+        : Boolean(S.phase === 'native' && S.nativePlaying),
+      duration: c.duration,
       position: c.owns ? clock.position(c) : nativePosition(), revision: S.revision, metadata: c.mediaMetadata };
   } });
   // Native visual effects consume stereo s16le at 48 kHz with millisecond
